@@ -171,6 +171,66 @@ end
         @test integrator.u ≈ first_u
     end
 
+    @testset "stage clocks follow the time type" begin
+        zero_rhs! = (du, u, p, t) -> fill!(du, 0)
+        decay! = (du, u, p, t) -> (du[1] = -u[1])
+        f = GenericSplitFunction(
+            (ODEFunction(zero_rhs!), ODEFunction(decay!), ODEFunction(zero_rhs!)),
+            (1:1, 1:1, 1:1),
+        )
+        offsets = range(0.0, 0.125; length = 5)
+        for t0 in (0.0, 16777217.0)
+            saveat = t0 .+ offsets
+            prob = OperatorSplittingProblem(f, Float32[1], (first(saveat), last(saveat)))
+            dt = TreeOption(f, step(offsets))
+            dt[f[1]] = step(offsets) / 4
+            sol = DiffEqBase.solve(prob, IMEXMRISR3(BS3()); dt, saveat, adaptive = false)
+            @test SciMLBase.successful_retcode(sol)
+            @test sol.t == saveat
+            @test eltype(sol.u[end]) === Float32
+            @test maximum(abs, only.(sol.u) .- exp.(-offsets)) < 1.0e-5
+        end
+    end
+
+    @testset "complex state uses real stage times" begin
+        zero_rhs! = ODEFunction((du, u, p, t) -> fill!(du, 0))
+        f = GenericSplitFunction((zero_rhs!, zero_rhs!, zero_rhs!), (1:1, 1:1, 1:1))
+        u0 = ComplexF64[1 + 2im]
+        prob = OperatorSplittingProblem(f, u0, (0.0, 0.125))
+        sol = DiffEqBase.solve(prob, IMEXMRISR3(BS3()); dt = 1 / 32, adaptive = false)
+        @test SciMLBase.successful_retcode(sol)
+        @test last(sol.t) === 0.125
+        @test last(sol.u) == u0
+    end
+
+    @testset "implicit cache starts at the supplied state and time" begin
+        t0 = 2.0
+        first_rhs_time = Ref{Union{Nothing, Float64}}(nothing)
+        zero_rhs! = (du, u, p, t) -> fill!(du, 0)
+        function impl!(du, u, p, t)
+            if first_rhs_time[] === nothing
+                first_rhs_time[] = t
+            end
+            du[1] = sqrt(u[1] - 0.5)
+            return nothing
+        end
+        f = GenericSplitFunction(
+            (ODEFunction(zero_rhs!), ODEFunction(zero_rhs!), ODEFunction(impl!)),
+            (1:1, 1:1, 1:1),
+        )
+        saveat = range(t0, t0 + 0.5; length = 5)
+        prob = OperatorSplittingProblem(f, [1.0], (first(saveat), last(saveat)))
+        exact(t) = 0.5 + (sqrt(0.5) + (t - t0) / 2)^2
+        for (alg, tolerance) in ((IMEXMRISR2(Heun()), 1.0e-4), (IMEXMRISR3(BS3()), 1.0e-5))
+            first_rhs_time[] = nothing
+            sol = DiffEqBase.solve(prob, alg; dt = 1 / 32, saveat, adaptive = false)
+            @test SciMLBase.successful_retcode(sol)
+            @test first_rhs_time[] === t0
+            @test sol.t == saveat
+            @test maximum(abs, only.(sol.u) .- exact.(saveat)) < tolerance
+        end
+    end
+
     # The interface errors are worth testing directly: they are the guard rails around
     # reusing GenericSplitFunction for an *additive* partition, which the type system
     # cannot express.
