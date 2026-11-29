@@ -41,12 +41,19 @@ end
 struct StageSchedule{T}
     tstops::Set{T}
     discontinuities::Set{T}
+    local_tstops::IdDict{Any, Set{T}}
+    leaf_stop_counts::IdDict{DEIntegrator, Int}
 end
+
+StageSchedule(discontinuities::Set{T}) where {T} =
+    StageSchedule(Set{T}(), discontinuities, IdDict{Any, Set{T}}(), IdDict{DEIntegrator, Int}())
 
 function reset_stage_stops!(schedule, tf, tstops)
     empty!(schedule.tstops)
     union!(schedule.tstops, tstops, schedule.discontinuities)
     push!(schedule.tstops, tf)
+    empty!(schedule.local_tstops)
+    empty!(schedule.leaf_stop_counts)
     return schedule
 end
 
@@ -322,7 +329,7 @@ function SciMLBase.__init(
         t0, tf, (tstops..., d_discontinuities...), saveat
     )
     stage_schedule = reset_stage_stops!(
-        StageSchedule(Set{tType}(), Set{tType}(d_discontinuities)), tf, tstops
+        StageSchedule(Set{tType}(d_discontinuities)), tf, tstops
     )
 
     u = setup_u(prob, alg, alias_u0)
@@ -504,7 +511,7 @@ function DiffEqBase.reinit!(
         integrator.child_subintegrators,
         config;
         t0, tf,
-        erase_sol, tstops, saveat, d_discontinuities,
+        erase_sol, tstops, saveat, d_discontinuities, stage_schedule = integrator.stage_schedule,
         reinit_callbacks, reinit_retcode
     )
     # A leaf's `reinit!` restores it to the `u0` slice captured when it was built, not
@@ -563,7 +570,7 @@ function _subreinit_child!(
         f_child,
         u0,
         child::DEIntegrator,
-        config::ConfigTree;
+        config::ConfigTree; stage_schedule,
         kwargs...
     )
     if child.dtchangeable
@@ -572,6 +579,7 @@ function _subreinit_child!(
         set_dt!(child, config.values.dt)
     end
     DiffEqBase.reinit!(child; kwargs...)
+    _record_leaf_stop_count!(child, stage_schedule)
     return nothing
 end
 
@@ -999,7 +1007,11 @@ function DiffEqBase.step!(integrator::AnySplitIntegrator, dt, stop_at_tdt = fals
         stop_at_tdt && !integrator.dtchangeable &&
             error("Cannot stop at t + dt if dtchangeable is false")
         tnext = integrator.t + dt
-        stop_at_tdt && _add_tstop!(integrator, tnext)
+        if stop_at_tdt
+            # A stage endpoint constrains this node. Its children set their own stage endpoints.
+            _check_new_tstop(integrator, tnext)
+            push!(integrator.tstops, integrator.tdir * tnext)
+        end
         while !reached_tstop(integrator, tnext, stop_at_tdt)
             step_header!(integrator)
             @timeit_debug "check_error" SciMLBase.check_error!(integrator) ∉ (
@@ -1663,16 +1675,34 @@ end
 function _step_signed!(child, dt, schedule)
     dt = oftype(child.t, dt)
     child.t + dt == child.t && return nothing
+    _record_leaf_stops!(child, schedule)
     if child.tdir * dt < zero(dt)
         pending = reverse_direction!(child, schedule)
         try
-            SciMLBase.step!(child, dt, true)
+            _step_stage!(child, dt, schedule)
         finally
             reverse_direction!(child, schedule, pending)
         end
     else
         _restore_current_discontinuity!(child, schedule)
-        SciMLBase.step!(child, dt, true)
+        _step_stage!(child, dt, schedule)
+    end
+    return nothing
+end
+
+_step_stage!(sub::SplitSubIntegrator, dt, schedule) = SciMLBase.step!(sub, dt, true)
+
+function _step_stage!(leaf::DEIntegrator, dt, schedule)
+    tnext = leaf.t + dt
+    try
+        SciMLBase.step!(leaf, dt, true)
+    finally
+        if !is_past_t(leaf, tnext) && tnext ∉ schedule.tstops && tnext ∉ _local_tstops(schedule, leaf)
+            heap = leaf.opts.tstops
+            pending = _take_stage_targets!(heap, leaf.tdir)
+            _stage_time_heap!(heap, leaf.t, leaf.tdir, Iterators.filter(!=(tnext), pending))
+        end
+        _record_leaf_stop_count!(leaf, schedule)
     end
     return nothing
 end
@@ -1837,6 +1867,7 @@ function _build_child(
         verbose = _inner_verbose(config.values.verbose),
         inner_values(config.values)...
     )
+    _record_leaf_stop_count!(integrator, stage_schedule)
     return integrator
 end
 
@@ -1906,12 +1937,21 @@ function DiffEqBase.add_tstop!(i::OperatorSplittingIntegrator, t)
     return nothing
 end
 
-DiffEqBase.add_tstop!(i::SplitSubIntegrator, t) = _add_tstop!(i, t)
+function DiffEqBase.add_tstop!(i::SplitSubIntegrator, t)
+    _add_tstop!(i, t)
+    _record_subtree_stop!(i.stage_schedule, i, t)
+    return nothing
+end
 
-function _add_tstop!(i::AnySplitIntegrator, t)
+function _check_new_tstop(i, t)
     is_past_t(i, t) &&
         error("Cannot add a tstop at $t because that is behind the current \
                integrator time $(i.t)")
+    return nothing
+end
+
+function _add_tstop!(i::AnySplitIntegrator, t)
+    _check_new_tstop(i, t)
     _add_tstop!.(i.child_subintegrators, t)
     push!(i.tstops, i.tdir * t)
     return nothing

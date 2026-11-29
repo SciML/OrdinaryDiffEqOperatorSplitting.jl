@@ -285,11 +285,9 @@ direction and may have fallen behind the clock by then.
 """
 function reverse_direction!(integrator::DEIntegrator, schedule, pending = nothing)
     opts = integrator.opts
+    pending === nothing && _record_leaf_stops!(integrator, schedule)
     saved = if pending === nothing
-        (
-            _take_stage_targets!(opts.tstops, integrator.tdir, schedule),
-            _take_stage_targets!(opts.saveat, integrator.tdir),
-        )
+        _take_stage_targets!(opts.saveat, integrator.tdir)
     else
         pending
     end
@@ -301,20 +299,27 @@ function reverse_direction!(integrator::DEIntegrator, schedule, pending = nothin
     opts.dtmax = -opts.dtmax
 
     t, tdir = integrator.t, integrator.tdir
-    _stage_time_heap!(opts.tstops, t, tdir, schedule.tstops, pending === nothing ? () : pending[1])
-    _stage_time_heap!(opts.saveat, t, tdir, pending === nothing ? () : pending[2])
+    _stage_time_heap!(opts.tstops, t, tdir, schedule.tstops, _local_tstops(schedule, integrator))
+    _stage_time_heap!(opts.saveat, t, tdir, pending === nothing ? () : saved)
     _stage_time_heap!(opts.d_discontinuities, t, tdir, schedule.discontinuities; include_current = true)
+    _record_leaf_stop_count!(integrator, schedule)
 
     return saved
 end
 
 function reverse_direction!(sub::SplitSubIntegrator, schedule, pending = nothing)
-    targets = pending === nothing ? _take_stage_targets!(sub.tstops, sub.tdir, schedule) : pending[1]
+    local_stops = _local_tstops(schedule, sub)
+    targets = if pending === nothing
+        _take_stage_targets!(sub.tstops, sub.tdir, schedule.tstops, local_stops)
+    else
+        pending[1]
+    end
     sub.tdir = -sub.tdir
     sub.dt = -sub.dt
     sub.dtcache = -sub.dtcache
 
-    _stage_time_heap!(sub.tstops, sub.t, sub.tdir, schedule.tstops, pending === nothing ? () : targets)
+    scheduled = Iterators.flatten((schedule.tstops, local_stops))
+    _stage_time_heap!(sub.tstops, sub.t, sub.tdir, scheduled, pending === nothing ? () : targets)
 
     # `add_tstop!` propagates eagerly to every descendant, so a child left facing the
     # old direction would reject the reversed node's next tstop as behind it.
@@ -326,12 +331,12 @@ function reverse_direction!(sub::SplitSubIntegrator, schedule, pending = nothing
     return targets, children
 end
 
-function _take_stage_targets!(heap, tdir, schedule = nothing)
+function _take_stage_targets!(heap, tdir, shared = (), local_stops = ())
     isempty(heap) && return ()
     times = typeof(tdir)[]
     while !isempty(heap)
         t = tdir * pop!(heap)
-        (schedule === nothing || !(t in schedule.tstops)) && push!(times, t)
+        t ∉ shared && t ∉ local_stops && push!(times, t)
     end
     return times
 end
@@ -346,6 +351,43 @@ function _stage_time_heap!(heap, t, tdir, schedule, pending = (); include_curren
         end
     end
     return heap
+end
+
+_local_tstops(schedule, child) = get(schedule.local_tstops, child, ())
+
+function _record_local_tstop!(schedule::StageSchedule{T}, child, t) where {T}
+    times = get!(Set{T}, schedule.local_tstops, child)
+    push!(times, t)
+    return nothing
+end
+
+_record_subtree_stop!(schedule, child::DEIntegrator, t) = _record_local_tstop!(schedule, child, t)
+
+function _record_subtree_stop!(schedule, sub::SplitSubIntegrator, t)
+    _record_local_tstop!(schedule, sub, t)
+    for child in sub.child_subintegrators
+        _record_subtree_stop!(schedule, child, t)
+    end
+    return nothing
+end
+
+_record_leaf_stops!(::SplitSubIntegrator, schedule) = nothing
+
+function _record_leaf_stop_count!(leaf, schedule)
+    schedule.leaf_stop_counts[leaf] = length(leaf.opts.tstops)
+    return nothing
+end
+
+function _record_leaf_stops!(leaf::DEIntegrator, schedule)
+    heap = leaf.opts.tstops
+    length(heap) > schedule.leaf_stop_counts[leaf] || return nothing
+    # Leaf `add_tstop!` only writes the active heap. The splitting machinery keeps
+    # its temporary endpoints local and consumes or removes them before returning.
+    for key in DiffEqBase.get_tstops_array(leaf)
+        t = leaf.tdir * key
+        t ∉ schedule.tstops && _record_local_tstop!(schedule, leaf, t)
+    end
+    return _record_leaf_stop_count!(leaf, schedule)
 end
 
 _restore_current_discontinuity!(::SplitSubIntegrator, schedule) = nothing

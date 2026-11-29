@@ -100,6 +100,8 @@ fsplit = GenericSplitFunction((ODEFunction(odeA), ODEFunction(odeB)), (dofs, dof
     @testset "Yoshida4 preserves schedules across negative stages" begin
         events = (0.11, 0.75)
         dynamic_stop = 0.12
+        child_stop = 0.125
+        leaf_stop = 0.13
         exact(t) = sum(max(0.0, t - event) for event in events)
         zero_rhs = ODEFunction((du, u, p, t) -> fill!(du, 0.0))
         step_rhs = ODEFunction((du, u, p, t) -> fill!(du, count(event -> t >= event, events)))
@@ -119,12 +121,15 @@ fsplit = GenericSplitFunction((ODEFunction(odeA), ODEFunction(odeB)), (dofs, dof
             SciMLBase.add_tstop!(integ, dynamic_stop)
             child = integ.child_subintegrators[2]
             leaf = nested ? child.child_subintegrators[2] : child
+            SciMLBase.add_tstop!(child, child_stop)
+            nested && SciMLBase.add_tstop!(leaf, leaf_stop)
             SciMLBase.step!(integ)
 
             @test integ.t ≈ 0.1
             @test only(integ.u) ≈ exact(integ.t) atol = 1.0e-14
             @test length(leaf.opts.d_discontinuities) == 2
-            for stop in (first(events), dynamic_stop)
+            local_stops = nested ? (child_stop, leaf_stop) : (child_stop,)
+            for stop in (first(events), dynamic_stop, local_stops...)
                 @test any(((a, b),) -> a < b == stop, intervals)
                 @test any(((a, b),) -> a > b == stop, intervals)
             end
@@ -134,7 +139,7 @@ fsplit = GenericSplitFunction((ODEFunction(odeA), ODEFunction(odeB)), (dofs, dof
             @test all(t -> t in sol.t, events)
             @test all(((t, u),) -> isapprox(only(u), exact(t); atol = 1.0e-14), zip(sol.t, sol.u))
             @test all(
-                ((a, b),) -> all(stop -> !(min(a, b) < stop < max(a, b)), (events..., dynamic_stop)),
+                ((a, b),) -> all(stop -> !(min(a, b) < stop < max(a, b)), (events..., dynamic_stop, local_stops...)),
                 intervals
             )
 
