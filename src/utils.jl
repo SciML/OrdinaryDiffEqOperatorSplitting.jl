@@ -299,10 +299,8 @@ function reverse_direction!(integrator::DEIntegrator, schedule, pending = nothin
     opts.dtmax = -opts.dtmax
 
     t, tdir = integrator.t, integrator.tdir
-    _stage_time_heap!(opts.tstops, t, tdir, schedule.tstops, _local_tstops(schedule, integrator))
+    _restore_leaf_stage_stops!(integrator, t, schedule)
     _stage_time_heap!(opts.saveat, t, tdir, pending === nothing ? () : saved)
-    _stage_time_heap!(opts.d_discontinuities, t, tdir, schedule.discontinuities; include_current = true)
-    _record_leaf_stop_count!(integrator, schedule)
 
     return saved
 end
@@ -351,6 +349,28 @@ function _stage_time_heap!(heap, t, tdir, schedule, pending = (); include_curren
         end
     end
     return heap
+end
+
+function _restore_leaf_stage_stops!(leaf, t, schedule)
+    tdir = leaf.tdir
+    _stage_time_heap!(leaf.opts.tstops, t, tdir, schedule.tstops, _local_tstops(schedule, leaf))
+    _stage_time_heap!(leaf.opts.d_discontinuities, t, tdir, schedule.discontinuities; include_current = true)
+    return _record_leaf_stop_count!(leaf, schedule)
+end
+
+function _reanchor_stage_queues!(leaf::DEIntegrator, t, schedule)
+    (schedule.tracks_local_stops && t != leaf.t) || return nothing
+    _record_leaf_stops!(leaf, schedule)
+    return _restore_leaf_stage_stops!(leaf, t, schedule)
+end
+
+function _reanchor_stage_queues!(sub::SplitSubIntegrator, t, schedule)
+    (schedule.tracks_local_stops && t != sub.t) || return nothing
+    local_stops = _local_tstops(schedule, sub)
+    targets = _take_stage_targets!(sub.tstops, sub.tdir, schedule.tstops, local_stops)
+    scheduled = Iterators.flatten((schedule.tstops, local_stops))
+    _stage_time_heap!(sub.tstops, t, sub.tdir, scheduled, targets)
+    return nothing
 end
 
 _local_tstops(schedule, child) = get(schedule.local_tstops, child, ())

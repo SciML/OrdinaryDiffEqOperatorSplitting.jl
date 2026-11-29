@@ -54,9 +54,11 @@ function StageSchedule(discontinuities::Set{T}, tracks_local_stops) where {T}
     )
 end
 
-function reset_stage_stops!(schedule, tf, tstops)
+function reset_stage_stops!(schedule, t0, tf, tstops)
     empty!(schedule.tstops)
-    union!(schedule.tstops, tstops, schedule.discontinuities)
+    for t in Iterators.flatten((tstops, schedule.discontinuities))
+        (t0 < t < tf || tf < t < t0) && push!(schedule.tstops, t)
+    end
     push!(schedule.tstops, tf)
     empty!(schedule.local_tstops)
     empty!(schedule.leaf_stop_counts)
@@ -336,7 +338,7 @@ function SciMLBase.__init(
         t0, tf, (tstops..., d_discontinuities...), saveat
     )
     stage_schedule = reset_stage_stops!(
-        StageSchedule(Set{tType}(d_discontinuities), _may_reverse_stages(alg)), tf, tstops
+        StageSchedule(Set{tType}(d_discontinuities), _may_reverse_stages(alg)), t0, tf, tstops
     )
 
     u = setup_u(prob, alg, alias_u0)
@@ -493,7 +495,7 @@ function DiffEqBase.reinit!(
     integrator.dt = config.values.dt
     integrator.dtcache = abs(config.values.dt)
     d_discontinuities = integrator.stage_schedule.discontinuities
-    reset_stage_stops!(integrator.stage_schedule, tf, tstops)
+    reset_stage_stops!(integrator.stage_schedule, t0, tf, tstops)
     integrator.tstops, integrator.saveat =
         tstops_and_saveat_heaps(t0, tf, (tstops..., d_discontinuities...), saveat)
     integrator.iter = 0
@@ -722,28 +724,30 @@ end
 # (`next_sync_is_continuous`), so a rollback that left the leaf state stale would
 # silently resume from the failed attempt.
 rollback_children!(parent::AnySplitIntegrator) = _rollback_children!(
-    parent.child_subintegrators, parent.child_solution_indices, parent.u, parent.t
+    parent.child_subintegrators, parent.child_solution_indices, parent.u, parent.t, parent.stage_schedule
 )
-@unroll function _rollback_children!(children::Tuple, solution_indices::Tuple, u_parent, t)
+@unroll function _rollback_children!(children::Tuple, solution_indices::Tuple, u_parent, t, schedule)
     i = 0
     @unroll for child in children
         i += 1
-        rollback_child!(child, u_parent, solution_indices[i], t)
+        rollback_child!(child, u_parent, solution_indices[i], t, schedule)
     end
 end
-function rollback_child!(child::SplitSubIntegrator, u_parent, solution_indices, t)
+function rollback_child!(child::SplitSubIntegrator, u_parent, solution_indices, t, schedule)
     child.u .= @view u_parent[solution_indices]
     RecursiveArrayTools.recursivecopy!(child.uprev, child.u)
+    _reanchor_stage_queues!(child, t, schedule)
     child.t = t
     child.tprev = t
     _reset_child_failure!(child)
     rollback_children!(child)
     return nothing
 end
-function rollback_child!(child::DEIntegrator, u_parent, solution_indices, t)
+function rollback_child!(child::DEIntegrator, u_parent, solution_indices, t, schedule)
     child.u .= @view u_parent[solution_indices]
     RecursiveArrayTools.recursivecopy!(child.uprev, child.u)
     mark_state_modified!(child)
+    _reanchor_stage_queues!(child, t, schedule)
     child.t = t
     child.tprev = t
     _reset_child_failure!(child)

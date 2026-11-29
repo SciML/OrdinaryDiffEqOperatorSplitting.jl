@@ -173,4 +173,42 @@ fsplit = GenericSplitFunction((ODEFunction(odeA), ODEFunction(odeB)), (dofs, dof
             @test all(((t, u),) -> isapprox(only(u), exact(t); atol = 1.0e-14), zip(sol.t, sol.u))
         end
     end
+
+    @testset "Adjoint replay restores leaf-local stops" begin
+        stop = 0.05
+        intervals = Tuple{Float64, Float64}[]
+        limiter!(u, leaf, p, t) = (push!(intervals, (leaf.t, t)); nothing)
+        rhs = ODEFunction((du, u, p, t) -> fill!(du, 1.0))
+        f = GenericSplitFunction((rhs, rhs), ([1], [1]))
+        prob = OperatorSplittingProblem(f, [0.0], (0.0, 1.0))
+        alg = AdjointPair(Ruth3((Euler(), Euler(; step_limiter! = limiter!))))
+        integ = SciMLBase.init(prob, alg; dt = 0.1, adaptive = false)
+        SciMLBase.add_tstop!(integ.child_subintegrators[2], stop)
+        SciMLBase.step!(integ)
+
+        departures = [b for (a, b) in intervals if iszero(a) && b > a]
+        @test length(departures) >= 2
+        @test first(departures) == stop
+        @test last(departures) == stop
+        @test all(((a, b),) -> !(min(a, b) < stop < max(a, b)), intervals)
+    end
+
+    @testset "Yoshida4 ignores stops outside the solve span" begin
+        excluded_stop = -0.02
+        intervals = Tuple{Float64, Float64}[]
+        limiter!(u, leaf, p, t) = (push!(intervals, (leaf.t, t)); nothing)
+        rhs = ODEFunction((du, u, p, t) -> fill!(du, 1.0))
+        f = GenericSplitFunction((rhs, rhs), ([1], [1]))
+        prob = OperatorSplittingProblem(f, [0.0], (0.0, 1.0))
+        alg = Yoshida4((Euler(), Euler(; step_limiter! = limiter!)))
+        integ = SciMLBase.init(prob, alg; dt = 0.1, tstops = (excluded_stop,), adaptive = false)
+
+        for _ in 1:2
+            SciMLBase.step!(integ)
+            @test any(((a, b),) -> b < excluded_stop < a, intervals)
+            @test all(((a, b),) -> b != excluded_stop, intervals)
+            empty!(intervals)
+            SciMLBase.reinit!(integ; erase_sol = true)
+        end
+    end
 end
