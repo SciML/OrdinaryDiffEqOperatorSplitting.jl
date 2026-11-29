@@ -102,12 +102,21 @@ fsplit = GenericSplitFunction((ODEFunction(odeA), ODEFunction(odeB)), (dofs, dof
         dynamic_stop = 0.12
         child_stop = 0.125
         leaf_stop = 0.13
+        limiter_stop = 0.25
         exact(t) = sum(max(0.0, t - event) for event in events)
         zero_rhs = ODEFunction((du, u, p, t) -> fill!(du, 0.0))
         step_rhs = ODEFunction((du, u, p, t) -> fill!(du, count(event -> t >= event, events)))
         for nested in (false, true)
             intervals = Tuple{Float64, Float64}[]
-            limiter!(u, leaf, p, t) = (push!(intervals, (leaf.t, t)); nothing)
+            registered_stop = false
+            function limiter!(u, leaf, p, t)
+                push!(intervals, (leaf.t, t))
+                if !registered_stop
+                    SciMLBase.add_tstop!(leaf, limiter_stop)
+                    registered_stop = true
+                end
+                return nothing
+            end
             euler = Euler(; step_limiter! = limiter!)
             inner_f = nested ? GenericSplitFunction((zero_rhs, step_rhs), ([1], [1])) : step_rhs
             inner_alg = nested ? LieTrotterGodunov((Euler(), euler)) : euler
@@ -136,10 +145,12 @@ fsplit = GenericSplitFunction((ODEFunction(odeA), ODEFunction(odeB)), (dofs, dof
 
             sol = SciMLBase.solve!(integ)
             @test sol.retcode == ReturnCode.Success
+            @test any(((a, b),) -> a < b == limiter_stop, intervals)
+            @test any(((a, b),) -> a > b == limiter_stop, intervals)
             @test all(t -> t in sol.t, events)
             @test all(((t, u),) -> isapprox(only(u), exact(t); atol = 1.0e-14), zip(sol.t, sol.u))
             @test all(
-                ((a, b),) -> all(stop -> !(min(a, b) < stop < max(a, b)), (events..., dynamic_stop, local_stops...)),
+                ((a, b),) -> all(stop -> !(min(a, b) < stop < max(a, b)), (events..., dynamic_stop, local_stops..., limiter_stop)),
                 intervals
             )
 

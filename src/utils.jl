@@ -355,6 +355,12 @@ end
 
 _local_tstops(schedule, child) = get(schedule.local_tstops, child, ())
 
+_may_reverse_stages(::SciMLBase.AbstractODEAlgorithm) = false
+_may_reverse_stages(::AbstractOperatorSplittingAlgorithm) = true
+function _may_reverse_stages(alg::Union{LieTrotterGodunov, StrangMarchuk, PalindromicPairLieTrotterGodunov})
+    return any(_may_reverse_stages, alg.inner_algs)
+end
+
 function _record_local_tstop!(schedule::StageSchedule{T}, child, t) where {T}
     times = get!(Set{T}, schedule.local_tstops, child)
     push!(times, t)
@@ -374,6 +380,7 @@ end
 _record_leaf_stops!(::SplitSubIntegrator, schedule) = nothing
 
 function _record_leaf_stop_count!(leaf, schedule)
+    schedule.tracks_local_stops || return nothing
     schedule.leaf_stop_counts[leaf] = length(leaf.opts.tstops)
     return nothing
 end
@@ -381,13 +388,23 @@ end
 function _record_leaf_stops!(leaf::DEIntegrator, schedule)
     heap = leaf.opts.tstops
     length(heap) > schedule.leaf_stop_counts[leaf] || return nothing
-    # Leaf `add_tstop!` only writes the active heap. The splitting machinery keeps
-    # its temporary endpoints local and consumes or removes them before returning.
+    _record_pending_leaf_stops!(leaf, schedule)
+    return _record_leaf_stop_count!(leaf, schedule)
+end
+
+function _record_pending_leaf_stops!(leaf, schedule, endpoint = nothing)
+    # A limiter or callback can add a stop as the step consumes another one.
+    # Inspect the pending entries even if the queue has the same size.
+    local_stops = _local_tstops(schedule, leaf)
     for key in DiffEqBase.get_tstops_array(leaf)
         t = leaf.tdir * key
-        t ∉ schedule.tstops && _record_local_tstop!(schedule, leaf, t)
+        if t == endpoint
+            endpoint = nothing
+        elseif t ∉ schedule.tstops && t ∉ local_stops
+            _record_local_tstop!(schedule, leaf, t)
+        end
     end
-    return _record_leaf_stop_count!(leaf, schedule)
+    return nothing
 end
 
 _restore_current_discontinuity!(::SplitSubIntegrator, schedule) = nothing
