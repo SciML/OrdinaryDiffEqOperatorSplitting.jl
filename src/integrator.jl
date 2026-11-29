@@ -44,10 +44,15 @@ struct StageSchedule{T}
     tracks_local_stops::Bool
     local_tstops::IdDict{Any, Set{T}}
     leaf_stop_counts::IdDict{DEIntegrator, Int}
+    leaf_stage_endpoints::IdDict{DEIntegrator, T}
 end
 
-StageSchedule(discontinuities::Set{T}, tracks_local_stops) where {T} =
-    StageSchedule(Set{T}(), discontinuities, tracks_local_stops, IdDict{Any, Set{T}}(), IdDict{DEIntegrator, Int}())
+function StageSchedule(discontinuities::Set{T}, tracks_local_stops) where {T}
+    return StageSchedule(
+        Set{T}(), discontinuities, tracks_local_stops, IdDict{Any, Set{T}}(),
+        IdDict{DEIntegrator, Int}(), IdDict{DEIntegrator, T}()
+    )
+end
 
 function reset_stage_stops!(schedule, tf, tstops)
     empty!(schedule.tstops)
@@ -55,6 +60,7 @@ function reset_stage_stops!(schedule, tf, tstops)
     push!(schedule.tstops, tf)
     empty!(schedule.local_tstops)
     empty!(schedule.leaf_stop_counts)
+    empty!(schedule.leaf_stage_endpoints)
     return schedule
 end
 
@@ -1704,14 +1710,11 @@ _step_stage!(sub::SplitSubIntegrator, dt, schedule) = SciMLBase.step!(sub, dt, t
 
 function _step_stage!(leaf::DEIntegrator, dt, schedule)
     tnext = leaf.t + dt
-    DiffEqBase.add_tstop!(leaf, tnext)
+    schedule.leaf_stage_endpoints[leaf] = tnext
     try
-        while !is_past_t(leaf, tnext)
-            SciMLBase.step!(leaf)
-            _record_pending_leaf_stops!(leaf, schedule, tnext)
-            leaf.sol.retcode ∈ (ReturnCode.Default, ReturnCode.Success) || break
-        end
+        SciMLBase.step!(leaf, dt, true)
     finally
+        delete!(schedule.leaf_stage_endpoints, leaf)
         if !is_past_t(leaf, tnext) && tnext ∉ schedule.tstops && tnext ∉ _local_tstops(schedule, leaf)
             heap = leaf.opts.tstops
             pending = _take_stage_targets!(heap, leaf.tdir)
@@ -1870,6 +1873,7 @@ function _build_child(
         SciMLBase.ODEProblem(f, u0, (t0, tf), p)
     end
 
+    options = _leaf_stage_options(prob2, alg, inner_values(config.values), stage_schedule)
     integrator = SciMLBase.__init(
         prob2, alg;
         dt = config.values.dt,
@@ -1881,7 +1885,7 @@ function _build_child(
         adaptive = config.values.adaptive,
         controller = config.values.controller,
         verbose = _inner_verbose(config.values.verbose),
-        inner_values(config.values)...
+        options...
     )
     _record_leaf_stop_count!(integrator, stage_schedule)
     return integrator
@@ -1949,7 +1953,7 @@ end
 
 function DiffEqBase.add_tstop!(i::OperatorSplittingIntegrator, t)
     _add_tstop!(i, t)
-    push!(i.stage_schedule.tstops, t)
+    i.stage_schedule.tracks_local_stops && push!(i.stage_schedule.tstops, t)
     return nothing
 end
 

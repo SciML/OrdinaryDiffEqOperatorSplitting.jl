@@ -355,6 +355,28 @@ end
 
 _local_tstops(schedule, child) = get(schedule.local_tstops, child, ())
 
+function _leaf_stage_options(prob, alg, options, schedule)
+    schedule.tracks_local_stops || return options
+    callbacks = DiffEqBase.CallbackSet(get(options, :callback, nothing))
+    function remember_stops(u, t, leaf)
+        # Conditions run after the leaf's limiters and before the integrator consumes
+        # its stop at t. Returning false leaves the state and saving unchanged.
+        endpoint = get(schedule.leaf_stage_endpoints, leaf, nothing)
+        _record_pending_leaf_stops!(leaf, schedule, endpoint)
+        return false
+    end
+    recorder = SciMLBase.DiscreteCallback(
+        remember_stops, Returns(nothing); initialize = Returns(nothing), save_positions = (false, false)
+    )
+    saveat = get(options, :saveat, ())
+    dense = get(options, :dense) do
+        get(options, :save_everystep, false) && isempty(saveat) &&
+            !OrdinaryDiffEqCore.default_linear_interpolation(prob, alg)
+    end
+    calck = get(options, :calck, !isempty(callbacks) || dense || !isempty(saveat))
+    return merge(options, (; callback = DiffEqBase.CallbackSet(callbacks, recorder), calck))
+end
+
 _may_reverse_stages(::SciMLBase.AbstractODEAlgorithm) = false
 _may_reverse_stages(::AbstractOperatorSplittingAlgorithm) = true
 function _may_reverse_stages(alg::Union{LieTrotterGodunov, StrangMarchuk, PalindromicPairLieTrotterGodunov})

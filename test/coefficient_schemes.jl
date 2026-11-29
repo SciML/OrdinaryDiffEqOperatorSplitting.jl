@@ -109,9 +109,12 @@ fsplit = GenericSplitFunction((ODEFunction(odeA), ODEFunction(odeB)), (dofs, dof
         for nested in (false, true)
             intervals = Tuple{Float64, Float64}[]
             registered_stop = false
+            immediate_stop = NaN
             function limiter!(u, leaf, p, t)
                 push!(intervals, (leaf.t, t))
                 if !registered_stop
+                    immediate_stop = t
+                    SciMLBase.add_tstop!(leaf, immediate_stop)
                     SciMLBase.add_tstop!(leaf, limiter_stop)
                     registered_stop = true
                 end
@@ -137,6 +140,7 @@ fsplit = GenericSplitFunction((ODEFunction(odeA), ODEFunction(odeB)), (dofs, dof
             @test integ.t ≈ 0.1
             @test only(integ.u) ≈ exact(integ.t) atol = 1.0e-14
             @test length(leaf.opts.d_discontinuities) == 2
+            @test any(((a, b),) -> a > b == immediate_stop, intervals)
             local_stops = nested ? (child_stop, leaf_stop) : (child_stop,)
             for stop in (first(events), dynamic_stop, local_stops...)
                 @test any(((a, b),) -> a < b == stop, intervals)
