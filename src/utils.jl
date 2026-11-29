@@ -348,6 +348,21 @@ function _stage_time_heap!(heap, t, tdir, schedule, pending = (); include_curren
     return heap
 end
 
+_restore_current_discontinuity!(::SplitSubIntegrator, schedule) = nothing
+
+function _restore_current_discontinuity!(leaf::DEIntegrator, schedule)
+    leaf.t in schedule.discontinuities || return nothing
+    # A splitting node can snap a leaf back onto a discontinuity after the leaf
+    # has already consumed the event and advanced one ulp past it.
+    key = leaf.tdir * leaf.t
+    heap = leaf.opts.d_discontinuities
+    while !isempty(heap) && first(heap) < key
+        pop!(heap)
+    end
+    (isempty(heap) || first(heap) != key) && push!(heap, key)
+    return nothing
+end
+
 # Check time-step information consistency
 validate_time_point(integrator::AnySplitIntegrator) = validate_time_point(integrator, integrator.child_subintegrators)
 function validate_time_point(parent, child::SplitSubIntegrator)

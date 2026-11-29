@@ -1671,6 +1671,7 @@ function _step_signed!(child, dt, schedule)
             reverse_direction!(child, schedule, pending)
         end
     else
+        _restore_current_discontinuity!(child, schedule)
         SciMLBase.step!(child, dt, true)
     end
     return nothing
@@ -1899,11 +1900,13 @@ function set_dt!(i::DEIntegrator, dt)
     return i.dt = dt
 end
 
-function DiffEqBase.add_tstop!(i::AnySplitIntegrator, t)
+function DiffEqBase.add_tstop!(i::OperatorSplittingIntegrator, t)
     _add_tstop!(i, t)
     push!(i.stage_schedule.tstops, t)
     return nothing
 end
+
+DiffEqBase.add_tstop!(i::SplitSubIntegrator, t) = _add_tstop!(i, t)
 
 function _add_tstop!(i::AnySplitIntegrator, t)
     is_past_t(i, t) &&

@@ -111,8 +111,9 @@ fsplit = GenericSplitFunction((ODEFunction(odeA), ODEFunction(odeB)), (dofs, dof
             inner_alg = nested ? LieTrotterGodunov((Euler(), euler)) : euler
             f = GenericSplitFunction((zero_rhs, inner_f), ([1], [1]))
             prob = OperatorSplittingProblem(f, [0.0], (0.0, 1.0))
+            alg = Yoshida4((Euler(), inner_alg))
             integ = SciMLBase.init(
-                prob, Yoshida4((Euler(), inner_alg));
+                prob, alg;
                 dt = 0.1, d_discontinuities = events, adaptive = false, save_everystep = true
             )
             SciMLBase.add_tstop!(integ, dynamic_stop)
@@ -142,6 +143,14 @@ fsplit = GenericSplitFunction((ODEFunction(odeA), ODEFunction(odeB)), (dofs, dof
             @test sol.retcode == ReturnCode.Success
             @test all(t -> t in sol.t, events)
             @test only(sol.u[end]) ≈ exact(1.0) atol = 1.0e-14
+
+            backward = OperatorSplittingProblem(f, [exact(1.0)], (1.0, 0.0))
+            sol = SciMLBase.solve(
+                backward, alg; dt = 0.1, d_discontinuities = events,
+                adaptive = false, save_everystep = true
+            )
+            @test sol.retcode == ReturnCode.Success
+            @test all(((t, u),) -> isapprox(only(u), exact(t); atol = 1.0e-14), zip(sol.t, sol.u))
         end
     end
 end
