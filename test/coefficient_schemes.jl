@@ -4,6 +4,7 @@ using Test
 import DiffEqBase: DiffEqBase, ODEFunction
 import SciMLBase
 import SciMLBase: ReturnCode
+using OrdinaryDiffEqLowOrderRK: Euler
 using OrdinaryDiffEqTsit5
 
 using OrdinaryDiffEqOperatorSplitting: SplittingCoefficients, coefficients, order
@@ -80,5 +81,134 @@ fsplit = GenericSplitFunction((ODEFunction(odeA), ODEFunction(odeB)), (dofs, dof
 
         @test integ.iter == 4
         @test integ.u ≈ reference atol = 1.0e-12
+    end
+
+    @testset "Yoshida4 preserves Float32 clocks" begin
+        unit_rhs = ODEFunction((du, u, p, t) -> fill!(du, 1.0f0))
+        f = GenericSplitFunction((unit_rhs, unit_rhs), ([1], [1]))
+        for (t0, tf) in ((0.0f0, 1.0f0), (1.0f0, 0.0f0))
+            prob = OperatorSplittingProblem(f, Float32[0], (t0, tf))
+            integ = SciMLBase.init(prob, Yoshida4((Euler(), Euler())); dt = 0.1f0, adaptive = false)
+            sol = SciMLBase.solve!(integ)
+            @test sol.retcode == ReturnCode.Success
+            @test sol.t[end] === tf
+            @test all(leaf -> leaf.t === tf, integ.child_subintegrators)
+            @test only(sol.u[end]) ≈ 2 * (tf - t0)
+        end
+    end
+
+    @testset "Yoshida4 preserves schedules across negative stages" begin
+        events = (0.11, 0.75)
+        dynamic_stop = 0.12
+        child_stop = 0.125
+        leaf_stop = 0.13
+        limiter_stop = 0.25
+        exact(t) = sum(max(0.0, t - event) for event in events)
+        zero_rhs = ODEFunction((du, u, p, t) -> fill!(du, 0.0))
+        step_rhs = ODEFunction((du, u, p, t) -> fill!(du, count(event -> t >= event, events)))
+        for nested in (false, true)
+            intervals = Tuple{Float64, Float64}[]
+            registered_stop = false
+            immediate_stop = NaN
+            function limiter!(u, leaf, p, t)
+                push!(intervals, (leaf.t, t))
+                if !registered_stop
+                    immediate_stop = t
+                    SciMLBase.add_tstop!(leaf, immediate_stop)
+                    SciMLBase.add_tstop!(leaf, limiter_stop)
+                    registered_stop = true
+                end
+                return nothing
+            end
+            euler = Euler(; step_limiter! = limiter!)
+            inner_f = nested ? GenericSplitFunction((zero_rhs, step_rhs), ([1], [1])) : step_rhs
+            inner_alg = nested ? LieTrotterGodunov((Euler(), euler)) : euler
+            f = GenericSplitFunction((zero_rhs, inner_f), ([1], [1]))
+            prob = OperatorSplittingProblem(f, [0.0], (0.0, 1.0))
+            alg = Yoshida4((Euler(), inner_alg))
+            integ = SciMLBase.init(
+                prob, alg;
+                dt = 0.1, d_discontinuities = events, adaptive = false, save_everystep = true
+            )
+            SciMLBase.add_tstop!(integ, dynamic_stop)
+            child = integ.child_subintegrators[2]
+            leaf = nested ? child.child_subintegrators[2] : child
+            SciMLBase.add_tstop!(child, child_stop)
+            nested && SciMLBase.add_tstop!(leaf, leaf_stop)
+            SciMLBase.step!(integ)
+
+            @test integ.t ≈ 0.1
+            @test only(integ.u) ≈ exact(integ.t) atol = 1.0e-14
+            @test length(leaf.opts.d_discontinuities) == 2
+            @test any(((a, b),) -> a > b == immediate_stop, intervals)
+            local_stops = nested ? (child_stop, leaf_stop) : (child_stop,)
+            for stop in (first(events), dynamic_stop, local_stops...)
+                @test any(((a, b),) -> a < b == stop, intervals)
+                @test any(((a, b),) -> a > b == stop, intervals)
+            end
+
+            sol = SciMLBase.solve!(integ)
+            @test sol.retcode == ReturnCode.Success
+            @test any(((a, b),) -> a < b == limiter_stop, intervals)
+            @test any(((a, b),) -> a > b == limiter_stop, intervals)
+            @test all(t -> t in sol.t, events)
+            @test all(((t, u),) -> isapprox(only(u), exact(t); atol = 1.0e-14), zip(sol.t, sol.u))
+            @test all(
+                ((a, b),) -> all(stop -> !(min(a, b) < stop < max(a, b)), (events..., dynamic_stop, local_stops..., limiter_stop)),
+                intervals
+            )
+
+            SciMLBase.reinit!(integ; erase_sol = true)
+            sol = SciMLBase.solve!(integ)
+            @test sol.retcode == ReturnCode.Success
+            @test all(t -> t in sol.t, events)
+            @test only(sol.u[end]) ≈ exact(1.0) atol = 1.0e-14
+
+            backward = OperatorSplittingProblem(f, [exact(1.0)], (1.0, 0.0))
+            sol = SciMLBase.solve(
+                backward, alg; dt = 0.1, d_discontinuities = events,
+                adaptive = false, save_everystep = true
+            )
+            @test sol.retcode == ReturnCode.Success
+            @test all(((t, u),) -> isapprox(only(u), exact(t); atol = 1.0e-14), zip(sol.t, sol.u))
+        end
+    end
+
+    @testset "Adjoint replay restores leaf-local stops" begin
+        stop = 0.05
+        intervals = Tuple{Float64, Float64}[]
+        limiter!(u, leaf, p, t) = (push!(intervals, (leaf.t, t)); nothing)
+        rhs = ODEFunction((du, u, p, t) -> fill!(du, 1.0))
+        f = GenericSplitFunction((rhs, rhs), ([1], [1]))
+        prob = OperatorSplittingProblem(f, [0.0], (0.0, 1.0))
+        alg = AdjointPair(Ruth3((Euler(), Euler(; step_limiter! = limiter!))))
+        integ = SciMLBase.init(prob, alg; dt = 0.1, adaptive = false)
+        SciMLBase.add_tstop!(integ.child_subintegrators[2], stop)
+        SciMLBase.step!(integ)
+
+        departures = [b for (a, b) in intervals if iszero(a) && b > a]
+        @test length(departures) >= 2
+        @test first(departures) == stop
+        @test last(departures) == stop
+        @test all(((a, b),) -> !(min(a, b) < stop < max(a, b)), intervals)
+    end
+
+    @testset "Yoshida4 ignores stops outside the solve span" begin
+        excluded_stop = -0.02
+        intervals = Tuple{Float64, Float64}[]
+        limiter!(u, leaf, p, t) = (push!(intervals, (leaf.t, t)); nothing)
+        rhs = ODEFunction((du, u, p, t) -> fill!(du, 1.0))
+        f = GenericSplitFunction((rhs, rhs), ([1], [1]))
+        prob = OperatorSplittingProblem(f, [0.0], (0.0, 1.0))
+        alg = Yoshida4((Euler(), Euler(; step_limiter! = limiter!)))
+        integ = SciMLBase.init(prob, alg; dt = 0.1, tstops = (excluded_stop,), adaptive = false)
+
+        for _ in 1:2
+            SciMLBase.step!(integ)
+            @test any(((a, b),) -> b < excluded_stop < a, intervals)
+            @test all(((a, b),) -> b != excluded_stop, intervals)
+            empty!(intervals)
+            SciMLBase.reinit!(integ; erase_sol = true)
+        end
     end
 end

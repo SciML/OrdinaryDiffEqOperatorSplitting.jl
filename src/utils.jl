@@ -6,7 +6,7 @@ Build the `tstops` and `saveat` heaps of a node covering `t0` to `tf`.
 Both store **`tdir`-scaled** times, the convention OrdinaryDiffEqCore's
 `initialize_tstops` follows, so that "the next one" is always the heap minimum and
 "ahead of `t`" is always `key > tdir * t`, whichever way the node integrates. It is
-also what lets [`reverse_direction!`](@ref) flip a node by re-signing its keys: the
+also what lets [`reverse_direction!`](@ref) rebuild the queues for either direction: the
 alternative, storing raw times and encoding the direction in the heap's ordering,
 puts the direction in the heap's *type*, where it cannot be changed in place.
 """
@@ -271,68 +271,197 @@ function _fix_dt_at_bounds!(integrator::AnySplitIntegrator)
 end
 
 """
-    reverse_direction!(integrator)
+    reverse_direction!(integrator, schedule[, pending])
 
 Flip an already-initialized integrator's direction of integration in place.
 
 Negating `dt` alone does not work: `fix_dt_at_bounds!` re-signs it to `tdir` and would
 replace it with `+dtmin` before `perform_step!` saw it.
 
-The `tstops`/`saveat`/`d_discontinuities` heaps store `tdir`-scaled times, so negating
-every key re-expresses the same raw times under the new direction -- which inverts the
-heap order, hence the rebuild. Times now *behind* are dropped, because `handle_tstop!`
-errors on an unconsumed stop that `t` has passed.
+Rebuild the active heaps from the solve's schedule so an event can be reached again
+after changing direction. Return the pending stage targets and save points so the
+caller can restore them when it flips back. Those keys belong to the original
+direction and may have fallen behind the clock by then.
 """
-function reverse_direction!(integrator::DEIntegrator)
+function reverse_direction!(integrator::DEIntegrator, schedule, pending = nothing)
+    opts = integrator.opts
+    pending === nothing && _record_leaf_stops!(integrator, schedule)
+    saved = if pending === nothing
+        _take_stage_targets!(opts.saveat, integrator.tdir)
+    else
+        pending
+    end
+
     integrator.tdir = -integrator.tdir
     integrator.dt = -integrator.dt
     integrator.dtcache = -integrator.dtcache
     integrator.dtpropose = -integrator.dtpropose
-
-    opts = integrator.opts
     opts.dtmax = -opts.dtmax
 
-    threshold = integrator.tdir * integrator.t
-    _reverse_time_heap!(opts.tstops, threshold)
-    _reverse_time_heap!(opts.saveat, threshold)
-    _reverse_time_heap!(opts.d_discontinuities, threshold)
+    t, tdir = integrator.t, integrator.tdir
+    _restore_leaf_stage_stops!(integrator, t, schedule)
+    _stage_time_heap!(opts.saveat, t, tdir, pending === nothing ? () : saved)
 
-    return integrator
+    return saved
 end
 
-function reverse_direction!(sub::SplitSubIntegrator)
+function reverse_direction!(sub::SplitSubIntegrator, schedule, pending = nothing)
+    local_stops = _local_tstops(schedule, sub)
+    targets = if pending === nothing
+        _take_stage_targets!(sub.tstops, sub.tdir, schedule.tstops, local_stops)
+    else
+        pending[1]
+    end
     sub.tdir = -sub.tdir
     sub.dt = -sub.dt
     sub.dtcache = -sub.dtcache
 
-    _reverse_time_heap!(sub.tstops, sub.tdir * sub.t)
+    scheduled = Iterators.flatten((schedule.tstops, local_stops))
+    _stage_time_heap!(sub.tstops, sub.t, sub.tdir, scheduled, pending === nothing ? () : targets)
 
     # `add_tstop!` propagates eagerly to every descendant, so a child left facing the
     # old direction would reject the reversed node's next tstop as behind it.
-    _reverse_children!(sub.child_subintegrators)
-
-    return sub
-end
-
-@unroll function _reverse_children!(children::Tuple)
-    @unroll for child in children
-        reverse_direction!(child)
+    children = if pending === nothing
+        map(child -> reverse_direction!(child, schedule), sub.child_subintegrators)
+    else
+        map((child, saved) -> reverse_direction!(child, schedule, saved), sub.child_subintegrators, pending[2])
     end
+    return targets, children
 end
 
-function _reverse_time_heap!(heap, threshold)
-    isempty(heap) && return heap
-    # Drain first: the new keys are the negated old ones, so pushing them back into
-    # the heap being read from would corrupt the ordering mid-traversal.
-    old = [pop!(heap)]
+function _take_stage_targets!(heap, tdir, shared = (), local_stops = ())
+    isempty(heap) && return ()
+    times = typeof(tdir)[]
     while !isempty(heap)
-        push!(old, pop!(heap))
+        t = tdir * pop!(heap)
+        t ∉ shared && t ∉ local_stops && push!(times, t)
     end
-    for key in old
-        reversed = -key
-        reversed > threshold && push!(heap, reversed)
+    return times
+end
+
+function _stage_time_heap!(heap, t, tdir, schedule, pending = (); include_current = false)
+    empty!(heap)
+    threshold = tdir * t
+    for time in Iterators.flatten((schedule, pending))
+        key = tdir * time
+        if key > threshold || (include_current && key == threshold)
+            push!(heap, key)
+        end
     end
     return heap
+end
+
+function _restore_leaf_stage_stops!(leaf, t, schedule)
+    tdir = leaf.tdir
+    _stage_time_heap!(leaf.opts.tstops, t, tdir, schedule.tstops, _local_tstops(schedule, leaf))
+    _stage_time_heap!(leaf.opts.d_discontinuities, t, tdir, schedule.discontinuities; include_current = true)
+    return _record_leaf_stop_count!(leaf, schedule)
+end
+
+function _reanchor_stage_queues!(leaf::DEIntegrator, t, schedule)
+    (schedule.tracks_local_stops && t != leaf.t) || return nothing
+    _record_leaf_stops!(leaf, schedule)
+    return _restore_leaf_stage_stops!(leaf, t, schedule)
+end
+
+function _reanchor_stage_queues!(sub::SplitSubIntegrator, t, schedule)
+    (schedule.tracks_local_stops && t != sub.t) || return nothing
+    local_stops = _local_tstops(schedule, sub)
+    targets = _take_stage_targets!(sub.tstops, sub.tdir, schedule.tstops, local_stops)
+    scheduled = Iterators.flatten((schedule.tstops, local_stops))
+    _stage_time_heap!(sub.tstops, t, sub.tdir, scheduled, targets)
+    return nothing
+end
+
+_local_tstops(schedule, child) = get(schedule.local_tstops, child, ())
+
+function _leaf_stage_options(prob, alg, options, schedule)
+    schedule.tracks_local_stops || return options
+    callbacks = DiffEqBase.CallbackSet(get(options, :callback, nothing))
+    function remember_stops(u, t, leaf)
+        # Conditions run after the leaf's limiters and before the integrator consumes
+        # its stop at t. Returning false leaves the state and saving unchanged.
+        endpoint = get(schedule.leaf_stage_endpoints, leaf, nothing)
+        _record_pending_leaf_stops!(leaf, schedule, endpoint)
+        return false
+    end
+    recorder = SciMLBase.DiscreteCallback(
+        remember_stops, Returns(nothing); initialize = Returns(nothing), save_positions = (false, false)
+    )
+    saveat = get(options, :saveat, ())
+    dense = get(options, :dense) do
+        get(options, :save_everystep, false) && isempty(saveat) &&
+            !OrdinaryDiffEqCore.default_linear_interpolation(prob, alg)
+    end
+    calck = get(options, :calck, !isempty(callbacks) || dense || !isempty(saveat))
+    return merge(options, (; callback = DiffEqBase.CallbackSet(callbacks, recorder), calck))
+end
+
+_may_reverse_stages(::SciMLBase.AbstractODEAlgorithm) = false
+_may_reverse_stages(::AbstractOperatorSplittingAlgorithm) = true
+function _may_reverse_stages(alg::Union{LieTrotterGodunov, StrangMarchuk, PalindromicPairLieTrotterGodunov})
+    return any(_may_reverse_stages, alg.inner_algs)
+end
+
+function _record_local_tstop!(schedule::StageSchedule{T}, child, t) where {T}
+    times = get!(Set{T}, schedule.local_tstops, child)
+    push!(times, t)
+    return nothing
+end
+
+_record_subtree_stop!(schedule, child::DEIntegrator, t) = _record_local_tstop!(schedule, child, t)
+
+function _record_subtree_stop!(schedule, sub::SplitSubIntegrator, t)
+    _record_local_tstop!(schedule, sub, t)
+    for child in sub.child_subintegrators
+        _record_subtree_stop!(schedule, child, t)
+    end
+    return nothing
+end
+
+_record_leaf_stops!(::SplitSubIntegrator, schedule) = nothing
+
+function _record_leaf_stop_count!(leaf, schedule)
+    schedule.tracks_local_stops || return nothing
+    schedule.leaf_stop_counts[leaf] = length(leaf.opts.tstops)
+    return nothing
+end
+
+function _record_leaf_stops!(leaf::DEIntegrator, schedule)
+    heap = leaf.opts.tstops
+    length(heap) > schedule.leaf_stop_counts[leaf] || return nothing
+    _record_pending_leaf_stops!(leaf, schedule)
+    return _record_leaf_stop_count!(leaf, schedule)
+end
+
+function _record_pending_leaf_stops!(leaf, schedule, endpoint = nothing)
+    # A limiter or callback can add a stop as the step consumes another one.
+    # Inspect the pending entries even if the queue has the same size.
+    local_stops = _local_tstops(schedule, leaf)
+    for key in DiffEqBase.get_tstops_array(leaf)
+        t = leaf.tdir * key
+        if t == endpoint
+            endpoint = nothing
+        elseif t ∉ schedule.tstops && t ∉ local_stops
+            _record_local_tstop!(schedule, leaf, t)
+        end
+    end
+    return nothing
+end
+
+_restore_current_discontinuity!(::SplitSubIntegrator, schedule) = nothing
+
+function _restore_current_discontinuity!(leaf::DEIntegrator, schedule)
+    leaf.t in schedule.discontinuities || return nothing
+    # A splitting node can snap a leaf back onto a discontinuity after the leaf
+    # has already consumed the event and advanced one ulp past it.
+    key = leaf.tdir * leaf.t
+    heap = leaf.opts.d_discontinuities
+    while !isempty(heap) && first(heap) < key
+        pop!(heap)
+    end
+    (isempty(heap) || first(heap) != key) && push!(heap, key)
+    return nothing
 end
 
 # Check time-step information consistency
