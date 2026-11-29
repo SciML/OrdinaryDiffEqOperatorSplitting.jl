@@ -4,6 +4,7 @@ using Test
 import DiffEqBase: DiffEqBase, ODEFunction
 import SciMLBase
 import SciMLBase: ReturnCode
+using OrdinaryDiffEqLowOrderRK: Euler
 using OrdinaryDiffEqTsit5
 
 using OrdinaryDiffEqOperatorSplitting: SplittingCoefficients, coefficients, order
@@ -80,5 +81,67 @@ fsplit = GenericSplitFunction((ODEFunction(odeA), ODEFunction(odeB)), (dofs, dof
 
         @test integ.iter == 4
         @test integ.u ≈ reference atol = 1.0e-12
+    end
+
+    @testset "Yoshida4 preserves Float32 clocks" begin
+        unit_rhs = ODEFunction((du, u, p, t) -> fill!(du, 1.0f0))
+        f = GenericSplitFunction((unit_rhs, unit_rhs), ([1], [1]))
+        for (t0, tf) in ((0.0f0, 1.0f0), (1.0f0, 0.0f0))
+            prob = OperatorSplittingProblem(f, Float32[0], (t0, tf))
+            integ = SciMLBase.init(prob, Yoshida4((Euler(), Euler())); dt = 0.1f0, adaptive = false)
+            sol = SciMLBase.solve!(integ)
+            @test sol.retcode == ReturnCode.Success
+            @test sol.t[end] === tf
+            @test all(leaf -> leaf.t === tf, integ.child_subintegrators)
+            @test only(sol.u[end]) ≈ 2 * (tf - t0)
+        end
+    end
+
+    @testset "Yoshida4 preserves schedules across negative stages" begin
+        events = (0.11, 0.75)
+        dynamic_stop = 0.12
+        exact(t) = sum(max(0.0, t - event) for event in events)
+        zero_rhs = ODEFunction((du, u, p, t) -> fill!(du, 0.0))
+        step_rhs = ODEFunction((du, u, p, t) -> fill!(du, count(event -> t >= event, events)))
+        for nested in (false, true)
+            intervals = Tuple{Float64, Float64}[]
+            limiter!(u, leaf, p, t) = (push!(intervals, (leaf.t, t)); nothing)
+            euler = Euler(; step_limiter! = limiter!)
+            inner_f = nested ? GenericSplitFunction((zero_rhs, step_rhs), ([1], [1])) : step_rhs
+            inner_alg = nested ? LieTrotterGodunov((Euler(), euler)) : euler
+            f = GenericSplitFunction((zero_rhs, inner_f), ([1], [1]))
+            prob = OperatorSplittingProblem(f, [0.0], (0.0, 1.0))
+            integ = SciMLBase.init(
+                prob, Yoshida4((Euler(), inner_alg));
+                dt = 0.1, d_discontinuities = events, adaptive = false, save_everystep = true
+            )
+            SciMLBase.add_tstop!(integ, dynamic_stop)
+            child = integ.child_subintegrators[2]
+            leaf = nested ? child.child_subintegrators[2] : child
+            SciMLBase.step!(integ)
+
+            @test integ.t ≈ 0.1
+            @test only(integ.u) ≈ exact(integ.t) atol = 1.0e-14
+            @test length(leaf.opts.d_discontinuities) == 2
+            for stop in (first(events), dynamic_stop)
+                @test any(((a, b),) -> a < b == stop, intervals)
+                @test any(((a, b),) -> a > b == stop, intervals)
+            end
+
+            sol = SciMLBase.solve!(integ)
+            @test sol.retcode == ReturnCode.Success
+            @test all(t -> t in sol.t, events)
+            @test all(((t, u),) -> isapprox(only(u), exact(t); atol = 1.0e-14), zip(sol.t, sol.u))
+            @test all(
+                ((a, b),) -> all(stop -> !(min(a, b) < stop < max(a, b)), (events..., dynamic_stop)),
+                intervals
+            )
+
+            SciMLBase.reinit!(integ; erase_sol = true)
+            sol = SciMLBase.solve!(integ)
+            @test sol.retcode == ReturnCode.Success
+            @test all(t -> t in sol.t, events)
+            @test only(sol.u[end]) ≈ exact(1.0) atol = 1.0e-14
+        end
     end
 end

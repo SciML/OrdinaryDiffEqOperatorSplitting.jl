@@ -6,7 +6,7 @@ Build the `tstops` and `saveat` heaps of a node covering `t0` to `tf`.
 Both store **`tdir`-scaled** times, the convention OrdinaryDiffEqCore's
 `initialize_tstops` follows, so that "the next one" is always the heap minimum and
 "ahead of `t`" is always `key > tdir * t`, whichever way the node integrates. It is
-also what lets [`reverse_direction!`](@ref) flip a node by re-signing its keys: the
+also what lets [`reverse_direction!`](@ref) rebuild the queues for either direction: the
 alternative, storing raw times and encoding the direction in the heap's ordering,
 puts the direction in the heap's *type*, where it cannot be changed in place.
 """
@@ -271,66 +271,79 @@ function _fix_dt_at_bounds!(integrator::AnySplitIntegrator)
 end
 
 """
-    reverse_direction!(integrator)
+    reverse_direction!(integrator, schedule[, pending])
 
 Flip an already-initialized integrator's direction of integration in place.
 
 Negating `dt` alone does not work: `fix_dt_at_bounds!` re-signs it to `tdir` and would
 replace it with `+dtmin` before `perform_step!` saw it.
 
-The `tstops`/`saveat`/`d_discontinuities` heaps store `tdir`-scaled times, so negating
-every key re-expresses the same raw times under the new direction -- which inverts the
-heap order, hence the rebuild. Times now *behind* are dropped, because `handle_tstop!`
-errors on an unconsumed stop that `t` has passed.
+Rebuild the active heaps from the solve's schedule so an event can be reached again
+after changing direction. Return the pending stage targets and save points so the
+caller can restore them when it flips back. Those keys belong to the original
+direction and may have fallen behind the clock by then.
 """
-function reverse_direction!(integrator::DEIntegrator)
+function reverse_direction!(integrator::DEIntegrator, schedule, pending = nothing)
+    opts = integrator.opts
+    saved = if pending === nothing
+        (
+            _take_stage_targets!(opts.tstops, integrator.tdir, schedule),
+            _take_stage_targets!(opts.saveat, integrator.tdir),
+        )
+    else
+        pending
+    end
+
     integrator.tdir = -integrator.tdir
     integrator.dt = -integrator.dt
     integrator.dtcache = -integrator.dtcache
     integrator.dtpropose = -integrator.dtpropose
-
-    opts = integrator.opts
     opts.dtmax = -opts.dtmax
 
-    threshold = integrator.tdir * integrator.t
-    _reverse_time_heap!(opts.tstops, threshold)
-    _reverse_time_heap!(opts.saveat, threshold)
-    _reverse_time_heap!(opts.d_discontinuities, threshold)
+    t, tdir = integrator.t, integrator.tdir
+    _stage_time_heap!(opts.tstops, t, tdir, schedule.tstops, pending === nothing ? () : pending[1])
+    _stage_time_heap!(opts.saveat, t, tdir, pending === nothing ? () : pending[2])
+    _stage_time_heap!(opts.d_discontinuities, t, tdir, schedule.discontinuities; include_current = true)
 
-    return integrator
+    return saved
 end
 
-function reverse_direction!(sub::SplitSubIntegrator)
+function reverse_direction!(sub::SplitSubIntegrator, schedule, pending = nothing)
+    targets = pending === nothing ? _take_stage_targets!(sub.tstops, sub.tdir, schedule) : pending[1]
     sub.tdir = -sub.tdir
     sub.dt = -sub.dt
     sub.dtcache = -sub.dtcache
 
-    _reverse_time_heap!(sub.tstops, sub.tdir * sub.t)
+    _stage_time_heap!(sub.tstops, sub.t, sub.tdir, schedule.tstops, pending === nothing ? () : targets)
 
     # `add_tstop!` propagates eagerly to every descendant, so a child left facing the
     # old direction would reject the reversed node's next tstop as behind it.
-    _reverse_children!(sub.child_subintegrators)
-
-    return sub
-end
-
-@unroll function _reverse_children!(children::Tuple)
-    @unroll for child in children
-        reverse_direction!(child)
+    children = if pending === nothing
+        map(child -> reverse_direction!(child, schedule), sub.child_subintegrators)
+    else
+        map((child, saved) -> reverse_direction!(child, schedule, saved), sub.child_subintegrators, pending[2])
     end
+    return targets, children
 end
 
-function _reverse_time_heap!(heap, threshold)
-    isempty(heap) && return heap
-    # Drain first: the new keys are the negated old ones, so pushing them back into
-    # the heap being read from would corrupt the ordering mid-traversal.
-    old = [pop!(heap)]
+function _take_stage_targets!(heap, tdir, schedule = nothing)
+    isempty(heap) && return ()
+    times = typeof(tdir)[]
     while !isempty(heap)
-        push!(old, pop!(heap))
+        t = tdir * pop!(heap)
+        (schedule === nothing || !(t in schedule.tstops)) && push!(times, t)
     end
-    for key in old
-        reversed = -key
-        reversed > threshold && push!(heap, reversed)
+    return times
+end
+
+function _stage_time_heap!(heap, t, tdir, schedule, pending = (); include_current = false)
+    empty!(heap)
+    threshold = tdir * t
+    for time in Iterators.flatten((schedule, pending))
+        key = tdir * time
+        if key > threshold || (include_current && key == threshold)
+            push!(heap, key)
+        end
     end
     return heap
 end

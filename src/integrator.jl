@@ -38,6 +38,18 @@ struct SaveOptions
     save_end::Bool
 end
 
+struct StageSchedule{T}
+    tstops::Set{T}
+    discontinuities::Set{T}
+end
+
+function reset_stage_stops!(schedule, tf, tstops)
+    empty!(schedule.tstops)
+    union!(schedule.tstops, tstops, schedule.discontinuities)
+    push!(schedule.tstops, tf)
+    return schedule
+end
+
 
 """
     SplitSubIntegratorStatus
@@ -114,6 +126,7 @@ mutable struct SplitSubIntegrator{
     dtcache::tType
     const dtchangeable::Bool
     tstops::tstopsType
+    const stage_schedule::StageSchedule{tType}
     iter::Int
     success_iter::Int
     EEst::EEstType
@@ -186,6 +199,7 @@ mutable struct OperatorSplittingIntegrator{
     const dtchangeable::Bool
     tstops::heapType
     _tstops::tstopsType
+    const stage_schedule::StageSchedule{tType}
     saveat::heapType
     _saveat::saveatType
     callback::callbackType
@@ -307,6 +321,9 @@ function SciMLBase.__init(
     tstops_internal, saveat_internal = tstops_and_saveat_heaps(
         t0, tf, (tstops..., d_discontinuities...), saveat
     )
+    stage_schedule = reset_stage_stops!(
+        StageSchedule(Set{tType}(), Set{tType}(d_discontinuities)), tf, tstops
+    )
 
     u = setup_u(prob, alg, alias_u0)
     uprev = setup_u(prob, alg, false)
@@ -340,7 +357,7 @@ function SciMLBase.__init(
         1:length(u),
         t0, tf,
         tstops, saveat, d_discontinuities, callback,
-        config
+        config, stage_schedule
     )
 
     cache = init_cache(
@@ -362,7 +379,7 @@ function SciMLBase.__init(
         t0, t0,
         dt, dtcache,
         dtchangeable,
-        tstops_internal, tstops,
+        tstops_internal, tstops, stage_schedule,
         saveat_internal, saveat,
         callback,
         callback_cache,
@@ -461,8 +478,10 @@ function DiffEqBase.reinit!(
     integrator.tprev = t0
     integrator.dt = config.values.dt
     integrator.dtcache = abs(config.values.dt)
+    d_discontinuities = integrator.stage_schedule.discontinuities
+    reset_stage_stops!(integrator.stage_schedule, tf, tstops)
     integrator.tstops, integrator.saveat =
-        tstops_and_saveat_heaps(t0, tf, tstops, saveat)
+        tstops_and_saveat_heaps(t0, tf, (tstops..., d_discontinuities...), saveat)
     integrator.iter = 0
     integrator.success_iter = 0
     reinit_node_controller!(integrator)
@@ -485,7 +504,7 @@ function DiffEqBase.reinit!(
         integrator.child_subintegrators,
         config;
         t0, tf,
-        erase_sol, tstops, saveat,
+        erase_sol, tstops, saveat, d_discontinuities,
         reinit_callbacks, reinit_retcode
     )
     # A leaf's `reinit!` restores it to the `u0` slice captured when it was built, not
@@ -564,6 +583,8 @@ function _subreinit_child!(
         config::ConfigTree;
         t0,
         tf,
+        tstops,
+        d_discontinuities,
         kwargs...
     )
     sub.t = t0
@@ -574,6 +595,7 @@ function _subreinit_child!(
     sub.force_stepfail = false
     sub.last_step_failed = false
     sub.status = SplitSubIntegratorStatus(ReturnCode.Default)
+    sub.tstops, _ = tstops_and_saveat_heaps(t0, tf, (tstops..., d_discontinuities...), ())
     reinit_node_controller!(sub)
     # Recurse into this node's children
     _subreinit_tuple!(
@@ -581,7 +603,7 @@ function _subreinit_child!(
         u0,
         sub.child_subintegrators,
         config;
-        t0, tf, kwargs...
+        t0, tf, tstops, d_discontinuities, kwargs...
     )
     return nothing
 end
@@ -977,7 +999,7 @@ function DiffEqBase.step!(integrator::AnySplitIntegrator, dt, stop_at_tdt = fals
         stop_at_tdt && !integrator.dtchangeable &&
             error("Cannot stop at t + dt if dtchangeable is false")
         tnext = integrator.t + dt
-        stop_at_tdt && DiffEqBase.add_tstop!(integrator, tnext)
+        stop_at_tdt && _add_tstop!(integrator, tnext)
         while !reached_tstop(integrator, tnext, stop_at_tdt)
             step_header!(integrator)
             @timeit_debug "check_error" SciMLBase.check_error!(integrator) ∉ (
@@ -1626,23 +1648,28 @@ function advance_solution_by!(
         sub::SplitSubIntegrator,
         dt
     )
-    _step_signed!(sub, dt)
+    _step_signed!(sub, dt, outer.stage_schedule)
     return nothing
 end
 
 # Leaf dispatch
 function advance_solution_by!(outer::AnySplitIntegrator, child::DEIntegrator, dt)
-    _step_signed!(child, dt)
+    _step_signed!(child, dt, outer.stage_schedule)
     return nothing
 end
 
 # Reversing first is also what satisfies `step!`'s own direction guard: once `tdir` is
 # flipped, a negative `dt` agrees with it.
-function _step_signed!(child, dt)
+function _step_signed!(child, dt, schedule)
+    dt = oftype(child.t, dt)
+    child.t + dt == child.t && return nothing
     if child.tdir * dt < zero(dt)
-        reverse_direction!(child)
-        SciMLBase.step!(child, dt, true)
-        reverse_direction!(child)
+        pending = reverse_direction!(child, schedule)
+        try
+            SciMLBase.step!(child, dt, true)
+        finally
+            reverse_direction!(child, schedule, pending)
+        end
     else
         SciMLBase.step!(child, dt, true)
     end
@@ -1665,7 +1692,7 @@ function build_subintegrators(
         solution_indices,
         t0, tf,
         tstops, saveat, d_discontinuities, callback,
-        config::ConfigTree
+        config::ConfigTree, stage_schedule
     )
     (; f, p) = prob
 
@@ -1679,7 +1706,7 @@ function build_subintegrators(
             f.solution_indices[i],
             t0, tf,
             tstops, saveat, d_discontinuities, callback,
-            config.children[i]
+            config.children[i], stage_schedule
         ),
         length(f.functions)
     )
@@ -1700,7 +1727,7 @@ function _build_child(
         solution_indices,
         t0, tf,
         tstops, saveat, d_discontinuities, callback,
-        config::ConfigTree
+        config::ConfigTree, stage_schedule
     )
     dt = config.values.dt
     tType = typeof(dt)
@@ -1723,7 +1750,7 @@ function _build_child(
             f.solution_indices[i],
             t0, tf,
             tstops, saveat, d_discontinuities, callback,
-            config.children[i]
+            config.children[i], stage_schedule
         ),
         length(f.functions)
     )
@@ -1751,6 +1778,7 @@ function _build_child(
         t0, t0, dt, dt,     # t, tprev, dt, dtcache
         isdtchangeable(alg),
         tstops_internal,
+        stage_schedule,
         0, 0,           # iter, success_iter
         EEst_val,
         controller_cache,
@@ -1780,7 +1808,7 @@ function _build_child(
         solution_indices,
         t0::T, tf::T,
         tstops, saveat, d_discontinuities, callback,
-        config::ConfigTree
+        config::ConfigTree, stage_schedule
     ) where {S, T, P, F}
     u = uouter[solution_indices]
     u0 = if f isa SciMLBase.AbstractSciMLFunction
@@ -1872,13 +1900,21 @@ function set_dt!(i::DEIntegrator, dt)
 end
 
 function DiffEqBase.add_tstop!(i::AnySplitIntegrator, t)
+    _add_tstop!(i, t)
+    push!(i.stage_schedule.tstops, t)
+    return nothing
+end
+
+function _add_tstop!(i::AnySplitIntegrator, t)
     is_past_t(i, t) &&
         error("Cannot add a tstop at $t because that is behind the current \
                integrator time $(i.t)")
-    DiffEqBase.add_tstop!.(i.child_subintegrators, t)
+    _add_tstop!.(i.child_subintegrators, t)
     push!(i.tstops, i.tdir * t)
     return nothing
 end
+
+_add_tstop!(i::DEIntegrator, t) = DiffEqBase.add_tstop!(i, t)
 
 function DiffEqBase.add_saveat!(i::OperatorSplittingIntegrator, t)
     is_past_t(i, t) &&
