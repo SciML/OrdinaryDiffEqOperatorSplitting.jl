@@ -29,10 +29,10 @@ Definition 1.2. These are cheap and they are the only defence against a transcri
 error in a table; the remaining order conditions are *not* checked, so a table that
 constructs successfully can still fail to attain the order it claims.
 """
-struct MRISRCoefficients{S, R, NΩ, T}
+struct MRISRCoefficients{S, R, NΩ, T, TTime}
     Ω::NTuple{NΩ, NTuple{R, NTuple{S, T}}}   # Ω[k+1] is the τ^k matrix; row R = S+1 is ω̂^{k}
     Γ::NTuple{R, NTuple{S, T}}               # row R = S+1 is γ̂
-    c::NTuple{S, T}
+    c::NTuple{S, TTime}
 end
 
 function MRISRCoefficients(
@@ -45,7 +45,7 @@ function MRISRCoefficients(
 
     Ωt = ntuple(k -> _rows_to_tuple(Ω[k], S), length(Ω))
     Γt = _rows_to_tuple(Γ, S)
-    return MRISRCoefficients{S, S + 1, length(Ω), T}(Ωt, Γt, ntuple(i -> c[i], S))
+    return MRISRCoefficients{S, S + 1, length(Ω), T, T}(Ωt, Γt, ntuple(i -> c[i], S))
 end
 
 _rows_to_tuple(M::AbstractMatrix, S::Int) =
@@ -191,17 +191,20 @@ nstages(::MRISRCoefficients{S}) where {S} = S
 num_omega(::MRISRCoefficients{S, R, NΩ}) where {S, R, NΩ} = NΩ
 
 """
-    convert_coefficients(coeffs::MRISRCoefficients, ::Type{T})
+    convert_coefficients(coeffs::MRISRCoefficients, ::Type{T}, ::Type{TTime} = T)
 
-Convert an exact (`Rational`) table to the working precision `T` of a state vector.
+Convert the weights of an exact (`Rational`) table to the real state precision `T`
+and its abscissae to the time precision `TTime`.
 Done once per `init_cache` so the step itself does no rational arithmetic.
 """
-function convert_coefficients(coeffs::MRISRCoefficients{S, R, NΩ}, ::Type{T}) where {S, R, NΩ, T}
+function convert_coefficients(
+        coeffs::MRISRCoefficients{S, R, NΩ}, ::Type{T}, ::Type{TTime} = T
+    ) where {S, R, NΩ, T, TTime}
     conv_rows(rows) = map(row -> map(T, row), rows)
-    return MRISRCoefficients{S, R, NΩ, T}(
+    return MRISRCoefficients{S, R, NΩ, T, TTime}(
         map(conv_rows, coeffs.Ω),
         conv_rows(coeffs.Γ),
-        map(T, coeffs.c),
+        map(TTime, coeffs.c),
     )
 end
 

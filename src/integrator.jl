@@ -338,7 +338,7 @@ function SciMLBase.__init(
     # the case in point -- its fast child integrates a right-hand side wrapped around
     # the forcing term that lives in the cache.
     cache = init_cache_with_parameters(
-        prob.f, alg, p;
+        prob.f, alg, p, t0;
         uprev = uprev, u = u,
     )
 
@@ -1663,15 +1663,17 @@ end
 # ---------------------------------------------------------------------------
 
 """
-    init_cache_with_parameters(f, alg, p; uprev, u)
+    init_cache_with_parameters(f, alg, p, t0; uprev, u)
 
 Internal entry point the tree uses to build a node's cache.
 
-Almost no cache depends on the problem parameters, so this forwards to the documented
-[`init_cache`](@ref) extension point and drops `p`. IMEX-MRI-SR is the exception: its
-cache holds a nonlinear solver for the slow implicit stages, which has to be built
-around the parameters of `f^{I}`.
+The default forwards to the documented [`init_cache`](@ref) extension point.
+IMEX-MRI-SR uses `t0` for its stage clocks and builds its nonlinear solver cache
+around the initial state, time and parameters of `f^{I}`.
 """
+init_cache_with_parameters(f, alg, p, t0; uprev, u) =
+    init_cache_with_parameters(f, alg, p; uprev, u)
+
 init_cache_with_parameters(f, alg, p; uprev, u) = init_cache(f, alg; uprev, u)
 
 """
@@ -1769,7 +1771,7 @@ function _build_child(
     )
 
     level_cache = init_cache_with_parameters(
-        f, alg, p;
+        f, alg, p, t0;
         uprev = uprev_sub, u = u_sub,
     )
 

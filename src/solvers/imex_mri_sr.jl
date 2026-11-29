@@ -166,10 +166,10 @@ end
 # NonlinearProblem's parameters. It is refreshed from the integrator every stage rather
 # than captured once: a callback may reassign `integrator.p`, and a stale copy would
 # silently solve the stage against the old parameters.
-mutable struct MRIStageParams{T, uType, P}
+mutable struct MRIStageParams{T, H, uType, P}
     p::P
     t::T            # tn + c_i H
-    γH::T           # H γ_{i,i}
+    γH::H           # H γ_{i,i}
     const z::uType  # everything in the stage that does not depend on Y_i
 end
 
@@ -204,24 +204,24 @@ struct IMEXMRISRCache{
 end
 
 function init_cache_with_parameters(
-        f::GenericSplitFunction, alg::AbstractIMEXMRISR, p;
+        f::GenericSplitFunction, alg::AbstractIMEXMRISR, p, t0;
         uprev::AbstractArray, u::AbstractVector,
     )
     _check_imex_mri_sr_function(f)
 
-    T = eltype(u)
-    coeffs = convert_coefficients(coefficients(alg), T)
+    T = real(eltype(u))
+    coeffs = convert_coefficients(coefficients(alg), T, typeof(t0))
     S = nstages(coeffs)
     NΩ = num_omega(coeffs)
 
-    forcing = MRIForcing(zero(T), one(T), ntuple(_ -> zero(u), NΩ))
+    forcing = MRIForcing(t0, one(t0), ntuple(_ -> zero(u), NΩ))
 
     # One nonlinear solver cache serves every stage of every step: only `t`, `γH` and
     # `z` change between stages, and those live in the stage parameters.
-    stage_params = MRIStageParams(p[3], zero(T), zero(T), zero(u))
+    stage_params = MRIStageParams(p[3], t0, zero(t0) * one(T), copy(u))
     nlprob = SciMLBase.NonlinearProblem(
         SciMLBase.NonlinearFunction{true}(MRIStageResidual(get_operator(f, 3))),
-        zero(u), stage_params,
+        copy(u), stage_params,
     )
     nlcache = SciMLBase.init(nlprob, alg.nlsolve)
 
