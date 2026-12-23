@@ -1,7 +1,7 @@
 # OrdinaryDiffEqOperatorSplitting.jl
 
-[![Stable](https://img.shields.io/badge/docs-stable-blue.svg)](https://docs.sciml.ai/OrdinaryDiffEqOperatorSplitting/stable/)
-[![Dev](https://img.shields.io/badge/docs-dev-blue.svg)](https://docs.sciml.ai/OrdinaryDiffEqOperatorSplitting/dev/)
+[![Stable](https://img.shields.io/badge/docs-stable-blue.svg)](https://sciml.github.io/OrdinaryDiffEqOperatorSplitting.jl/stable/)
+[![Dev](https://img.shields.io/badge/docs-dev-blue.svg)](https://sciml.github.io/OrdinaryDiffEqOperatorSplitting.jl/dev/)
 [![Build Status](https://github.com/SciML/OrdinaryDiffEqOperatorSplitting.jl/actions/workflows/Tests.yml/badge.svg)](https://github.com/SciML/OrdinaryDiffEqOperatorSplitting.jl/actions/workflows/Tests.yml?query=branch%3Amain)
 [![Coverage](https://codecov.io/gh/SciML/OrdinaryDiffEqOperatorSplitting.jl/branch/main/graph/badge.svg)](https://codecov.io/gh/SciML/OrdinaryDiffEqOperatorSplitting.jl)
 
@@ -74,4 +74,4 @@ end
 
 ## Available Solvers
 
-For the list of available solvers, please refer to the [OrdinaryDiffEqOperatorSplitting.jl Solvers](https://docs.sciml.ai/OrdinaryDiffEqOperatorSplitting/dev/api-reference/#Solvers) pages.
+For the list of available solvers, please refer to the [OrdinaryDiffEqOperatorSplitting.jl Solvers](https://sciml.github.io/OrdinaryDiffEqOperatorSplitting.jl/dev/api-reference/#Solvers) pages.
