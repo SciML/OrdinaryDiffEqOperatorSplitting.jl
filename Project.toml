@@ -5,7 +5,6 @@ authors = ["Dennis Ogiermann <termi-official@users.noreply.github.com> and contr
 
 [deps]
 BinaryHeaps = "b2a6c25c-c996-4615-94ab-6e519ffb8690"
-CommonSolve = "38540f10-b2f7-11e9-35d8-d573e4eb0ff2"
 DiffEqBase = "2b5f629d-d688-5b77-993f-72d75c75574e"
 OrdinaryDiffEqCore = "bbf590c4-e513-4bbe-9b18-05decba2e5d8"
 OrdinaryDiffEqLowOrderRK = "1344f307-1e59-4825-a18e-ace9aa3fa4c6"
@@ -20,7 +19,6 @@ Unrolled = "9602ed7d-8fef-5bc8-8597-8f21381861e8"
 [compat]
 Symbolics = "7.39.2"
 BinaryHeaps = "1.0.0, 2"
-CommonSolve = "0.2.7"
 DiffEqBase = "7.5"
 ModelingToolkit = "11.26"
 OrdinaryDiffEqCore = "4.22"
