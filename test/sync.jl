@@ -14,12 +14,7 @@ mutable struct MockLeaf{U, UP} <: SciMLBase.AbstractODEIntegrator{Nothing, true,
     u_modified::Bool
 end
 
-@static if isdefined(SciMLBase, :derivative_discontinuity!)
-    SciMLBase.derivative_discontinuity!(m::MockLeaf, b) = m.u_modified = b
-end
-@static if isdefined(DiffEqBase, :u_modified!)
-    DiffEqBase.u_modified!(m::MockLeaf, b) = m.u_modified = b
-end
+SciMLBase.derivative_discontinuity!(m::MockLeaf, b) = m.u_modified = b
 
 @testset "need_sync" begin
     # A device array package's own contiguous view (e.g. GPUArrays' `derive`) comes
