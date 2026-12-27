@@ -246,6 +246,8 @@ end
 _root_value(opt::TreeOption) = opt.value
 _root_value(v) = v
 
+_init_cache(f, alg, dt; uprev, u) = init_cache(f, alg; uprev, u)
+
 # ---------------------------------------------------------------------------
 # __init
 # ---------------------------------------------------------------------------
@@ -353,8 +355,8 @@ function SciMLBase.__init(
         config
     )
 
-    cache = init_cache(
-        prob.f, alg;
+    cache = _init_cache(
+        prob.f, alg, dt;
         uprev = uprev, u = u,
     )
 
@@ -1837,8 +1839,8 @@ function _build_child(
         t0, tf, (tstops..., d_discontinuities...), ()
     )
 
-    level_cache = init_cache(
-        f, alg;
+    level_cache = _init_cache(
+        f, alg, dt;
         uprev = uprev_sub, u = u_sub,
     )
 

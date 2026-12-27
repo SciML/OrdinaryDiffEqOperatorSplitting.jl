@@ -72,15 +72,17 @@ end
 
 Base.show(io::IO, alg::Yoshida4) = _show_scheme(io, "Yoshida4", alg.inner_algs)
 
-const YOSHIDA4_W1 = 1 / (2 - cbrt(2))
-const YOSHIDA4_W0 = -cbrt(2) * YOSHIDA4_W1
+function _yoshida4_coefficients(unit)
+    two = unit + unit
+    root = cbrt(two)
+    w1 = unit / (two - root)
+    w0 = -root * w1
+    outer = w1 / two
+    middle = (w1 + w0) / two
+    return SplittingCoefficients((outer, w1), (middle, w0), (middle, w1), (outer, zero(w1)))
+end
 
-const YOSHIDA4_COEFFICIENTS = SplittingCoefficients(
-    (YOSHIDA4_W1 / 2, YOSHIDA4_W1),
-    ((YOSHIDA4_W1 + YOSHIDA4_W0) / 2, YOSHIDA4_W0),
-    ((YOSHIDA4_W1 + YOSHIDA4_W0) / 2, YOSHIDA4_W1),
-    (YOSHIDA4_W1 / 2, 0.0),
-)
+const YOSHIDA4_COEFFICIENTS = _yoshida4_coefficients(1.0)
 
 coefficients(::Yoshida4) = YOSHIDA4_COEFFICIENTS
 order(::Yoshida4) = 4
@@ -90,4 +92,8 @@ function init_cache(
         uprev::AbstractArray, u::AbstractVector,
     )
     return SplittingCoefficientsCache(u, uprev, coefficients(alg))
+end
+
+function _init_cache(f::GenericSplitFunction, alg::Yoshida4, dt; uprev, u)
+    return SplittingCoefficientsCache(u, uprev, _yoshida4_coefficients(one(dt)))
 end

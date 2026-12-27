@@ -2,10 +2,12 @@ using OrdinaryDiffEqOperatorSplitting
 using Test
 
 import DiffEqBase: DiffEqBase, ODEFunction
+using OrdinaryDiffEqLowOrderRK: Euler
 import SciMLBase
 import SciMLBase: ReturnCode
 using OrdinaryDiffEqTsit5
 
+import OrdinaryDiffEqOperatorSplitting as OS
 using OrdinaryDiffEqOperatorSplitting: SplittingCoefficients, coefficients, order
 
 # Non-commuting pair with a known exact solution, as in test/backward.jl.
@@ -15,6 +17,19 @@ odeB(du, u, p, t) = (du[1] = 0.5 * u[2]; du[2] = 0.5 * u[1]; nothing)
 dofs = [1, 2]
 u0 = [1.0, 1.0]
 fsplit = GenericSplitFunction((ODEFunction(odeA), ODEFunction(odeB)), (dofs, dofs))
+
+struct Float64Table{T <: Tuple} <: OS.AbstractOperatorSplittingAlgorithm
+    inner_algs::T
+end
+
+OS.coefficients(::Float64Table) = SplittingCoefficients((1.7, 1.0), (-0.7, 0.0))
+OS.order(::Float64Table) = 1
+
+function OS.init_cache(
+        f::GenericSplitFunction, alg::Float64Table; uprev::AbstractArray, u::AbstractVector
+    )
+    return OS.SplittingCoefficientsCache(u, uprev, coefficients(alg))
+end
 
 # Convergence orders live in test/convergence.jl, which runs every algorithm over two
 # and three operators, nested, forward and backward. What is left here is what is
@@ -54,6 +69,55 @@ fsplit = GenericSplitFunction((ODEFunction(odeA), ODEFunction(odeB)), (dofs, dof
             SplittingCoefficients{3, 2}
         @test (@inferred coefficients(LieTrotterGodunov((Tsit5(), Tsit5())))) isa
             SplittingCoefficients{1, 2}
+    end
+
+    @testset "Float32 coefficient-table solves" begin
+        A = [-1.0 0.0; 0.0 -2.0]
+        B = [0.0 0.5; 0.5 0.0]
+        function euler_flows(u, flows)
+            for (operator, weight) in flows
+                # Each leaf takes Euler steps of at most the configured 0.1.
+                if abs(weight) > 1
+                    u = u + copysign(0.1, weight) * (operator * u)
+                    weight -= sign(weight)
+                end
+                u = u + (0.1 * weight) * (operator * u)
+            end
+            return u
+        end
+
+        w1 = 1 / (2 - cbrt(2.0))
+        w0 = 1 - 2w1
+        a = w1 / 2
+        b = (w1 + w0) / 2
+        yoshida_flows = ((A, a), (B, w1), (A, b), (B, w0), (A, b), (B, w1), (A, a))
+        custom_flows = ((A, 1.7), (B, 1.0), (A, -0.7))
+
+        leaves = (Euler(), Euler())
+        custom = Float64Table(leaves)
+        @testset "$(nameof(typeof(alg)))" for (alg, flows) in (
+                (Yoshida4(leaves), yoshida_flows), (custom, custom_flows),
+                (AdjointPair(custom), custom_flows),
+            )
+            reference = [1.0, 1.0]
+            for _ in 1:4
+                forward = euler_flows(reference, flows)
+                reference = if alg isa AdjointPair
+                    (forward + euler_flows(reference, reverse(flows))) / 2
+                else
+                    forward
+                end
+            end
+
+            prob = OperatorSplittingProblem(fsplit, Float32[1, 1], (0.0f0, 0.4f0))
+            integ = DiffEqBase.init(prob, alg; dt = 0.1f0, adaptive = false)
+            DiffEqBase.solve!(integ)
+
+            @test integ.sol.retcode == ReturnCode.Success
+            @test integ.t === 0.4f0
+            @test integ.u ≈ reference rtol = 8eps(Float32)
+            @test eltype(first(integ.cache.coeffs.a)) === (alg isa Yoshida4 ? Float32 : Float64)
+        end
     end
 
     @testset "the table is re-applied faithfully on every step" begin

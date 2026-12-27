@@ -96,7 +96,7 @@ end
         coefficient = stage[i]
         # A zero coefficient is the identity flow, so it is skipped sync and all.
         if !iszero(coefficient)
-            _advance_child!(parent, child, i, coefficient * dt)
+            _advance_child!(parent, child, i, oftype(dt, coefficient * dt))
             parent.force_stepfail && return
         end
     end
@@ -118,7 +118,7 @@ end
         i = N + 1 - j
         coefficient = stage[i]
         if !iszero(coefficient)
-            _advance_child!(parent, child, i, coefficient * dt)
+            _advance_child!(parent, child, i, oftype(dt, coefficient * dt))
             parent.force_stepfail && return
         end
     end
