@@ -95,5 +95,7 @@ function init_cache(
 end
 
 function _init_cache(f::GenericSplitFunction, alg::Yoshida4, dt; uprev, u)
-    return SplittingCoefficientsCache(u, uprev, _yoshida4_coefficients(one(dt)))
+    unit = one(dt)
+    unit isa Float64 && return init_cache(f, alg; uprev, u)
+    return SplittingCoefficientsCache(u, uprev, _yoshida4_coefficients(unit))
 end
