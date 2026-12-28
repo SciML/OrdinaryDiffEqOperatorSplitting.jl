@@ -391,14 +391,7 @@ end
 end
 
 function _reverse_time_heap!(heap, threshold)
-    isempty(heap) && return heap
-    # Drain first: the new keys are the negated old ones, so pushing them back into
-    # the heap being read from would corrupt the ordering mid-traversal.
-    old = [pop!(heap)]
-    while !isempty(heap)
-        push!(old, pop!(heap))
-    end
-    for key in old
+    for key in BinaryHeaps.extract_all!(heap)
         reversed = -key
         reversed > threshold && push!(heap, reversed)
     end

@@ -1,30 +1,163 @@
 # ---------------------------------------------------------------------------
-# Pairs of a scheme and its adjoint
-#
-# Running a scheme together with its adjoint from the same initial value gives both a
-# solution one order higher and an error estimate, which is what makes these the
-# adaptive splitting schemes of the package. See [AuzHofKetKoc:2017:psm](@cite), §3.
+# Lie-Trotter-Godunov operator splitting
 # ---------------------------------------------------------------------------
-
 """
-    _pair_average_and_estimate!(parent, uforward, dt)
+    LieTrotterGodunov <: AbstractOperatorSplittingAlgorithm
 
-Combine the two members of a scheme/adjoint pair, `parent.u` and `uforward`, into the
-higher-order solution and, when the node is adaptive, the local error estimate.
-
-This is the Milne device of [AuzHofKetKoc:2017:psm](@cite), §3: for a base scheme of
-odd order `p` the two members have leading error terms `±C h^{p+1}`, so their average
-is of order `p+1` and half their difference estimates the base scheme's local error.
-`uforward` is overwritten with the scaled residual.
+First-order sequential operator splitting algorithm attributed to
+[Lie:1880:tti,Tro:1959:psg,God:1959:dmn](@cite).
 """
-function _pair_average_and_estimate!(parent, uforward, dt)
-    parent.u .= (parent.u .+ uforward) ./ 2
-    if parent.controller_cache !== nothing
-        (; abstol, reltol, internalnorm) = parent.opts
-        @. uforward = (parent.u - uforward) /
-            (abstol + max(abs(parent.u), abs(parent.uprev)) * reltol)
-        OrdinaryDiffEqCore.set_EEst!(parent, internalnorm(uforward, parent.t + dt))
+struct LieTrotterGodunov{AlgTupleType} <: AbstractOperatorSplittingAlgorithm
+    inner_algs::AlgTupleType # Tuple of timesteppers for inner problems
+end
+
+function Base.show(io::IO, alg::LieTrotterGodunov)
+    print(io, "LTG (")
+    for inner_alg in alg.inner_algs[1:(end - 1)]
+        Base.show(io, inner_alg)
+        print(io, " -> ")
     end
+    length(alg.inner_algs) > 0 && Base.show(io, alg.inner_algs[end])
+    return print(io, ")")
+end
+
+struct LieTrotterGodunovCache{uType, uprevType} <: AbstractOperatorSplittingCache
+    u::uType
+    uprev::uprevType
+end
+
+function init_cache(
+        f::GenericSplitFunction, alg::LieTrotterGodunov;
+        uprev::AbstractArray, u::AbstractVector,
+    )
+    return LieTrotterGodunovCache(u, uprev)
+end
+
+@unroll function _perform_step!(
+        parent,
+        children::Tuple,
+        cache::LieTrotterGodunovCache,
+        dt
+    )
+    i = 0
+    @unroll for child in children
+        i += 1
+
+        idxs = parent.child_solution_indices[i]
+        sync = parent.child_synchronizers[i]
+
+        @timeit_debug "sync ->" forward_sync_subintegrator!(parent, child, idxs, sync)
+        @timeit_debug "time solve" advance_solution_by!(parent, child, dt)
+        if child_failed(child)
+            parent.force_stepfail = true
+            return
+        end
+
+        @timeit_debug "sync <-" backward_sync_subintegrator!(parent, child, idxs, sync)
+    end
+end
+
+# ---------------------------------------------------------------------------
+# Strang-Marchuk operator splitting
+# ---------------------------------------------------------------------------
+"""
+    StrangMarchuk <: AbstractOperatorSplittingAlgorithm
+
+Second-order symmetric (palindromic) operator splitting algorithm attributed to
+[Str:1968:ccd,Mar:1971:tsm](@cite).
+
+For ``N`` operators the scheme performs
+
+``A_1(\\Delta t/2) \\to \\cdots \\to A_{N-1}(\\Delta t/2) \\to A_N(\\Delta t) \\to A_{N-1}(\\Delta t/2) \\to \\cdots \\to A_1(\\Delta t/2)``
+
+achieving second-order accuracy through symmetry.
+"""
+struct StrangMarchuk{AlgTupleType} <: AbstractOperatorSplittingAlgorithm
+    inner_algs::AlgTupleType # Tuple of timesteppers for inner problems
+end
+
+function Base.show(io::IO, alg::StrangMarchuk)
+    print(io, "SM (")
+    for inner_alg in alg.inner_algs[1:(end - 1)]
+        Base.show(io, inner_alg)
+        print(io, " -> ")
+    end
+    length(alg.inner_algs) > 0 && Base.show(io, alg.inner_algs[end])
+    return print(io, ")")
+end
+
+struct StrangMarchukCache{uType, uprevType} <: AbstractOperatorSplittingCache
+    u::uType
+    uprev::uprevType
+end
+
+function init_cache(
+        f::GenericSplitFunction, alg::StrangMarchuk;
+        uprev::AbstractArray, u::AbstractVector,
+    )
+    return StrangMarchukCache(u, uprev)
+end
+
+# Forward pass: A₁(dt/2) → … → Aₙ₋₁(dt/2) → Aₙ(dt)
+@unroll function _sm_forward_pass!(parent, children::Tuple, half_dt, dt)
+    N = length(children)
+    i = 0
+    @unroll for child in children
+        i += 1
+        step_dt = i < N ? half_dt : dt
+
+        idxs = parent.child_solution_indices[i]
+        sync = parent.child_synchronizers[i]
+
+        @timeit_debug "sync ->" forward_sync_subintegrator!(parent, child, idxs, sync)
+        @timeit_debug "time solve" advance_solution_by!(parent, child, step_dt)
+        if child_failed(child)
+            parent.force_stepfail = true
+            return
+        end
+
+        @timeit_debug "sync <-" backward_sync_subintegrator!(parent, child, idxs, sync)
+    end
+end
+
+# Reverse pass: Aₙ₋₁(dt/2) → … → A₁(dt/2)
+@unroll function _sm_reverse_pass!(parent, rev_front::Tuple, half_dt, N)
+    j = 0
+    @unroll for child in rev_front
+        j += 1
+        i = N - j
+
+        idxs = parent.child_solution_indices[i]
+        sync = parent.child_synchronizers[i]
+
+        @timeit_debug "sync ->" forward_sync_subintegrator!(parent, child, idxs, sync)
+        @timeit_debug "time solve" advance_solution_by!(parent, child, half_dt)
+        if child_failed(child)
+            parent.force_stepfail = true
+            return
+        end
+
+        @timeit_debug "sync <-" backward_sync_subintegrator!(parent, child, idxs, sync)
+    end
+end
+
+function _perform_step!(
+        parent,
+        children::Tuple,
+        cache::StrangMarchukCache,
+        dt
+    )
+    half_dt = dt / 2
+
+    # Skip sync of for first solve, because it is already in sync
+    mark_next_sync_continuous(parent)
+
+    _sm_forward_pass!(parent, children, half_dt, dt)
+    parent.force_stepfail && return
+
+    _sm_reverse_pass!(parent, reverse(children[1:(end - 1)]), half_dt, length(children))
+    parent.force_stepfail && return
+
     return
 end
 
@@ -93,10 +226,15 @@ end
 PalindromicPairLieTrotterGodunov(inner_algs::Tuple; local_extrapolation::Bool = true) =
     PalindromicPairLieTrotterGodunov(inner_algs, local_extrapolation)
 
-Base.show(io::IO, alg::PalindromicPairLieTrotterGodunov) =
-    _show_scheme(io, alg.local_extrapolation ? "PPLTG" : "PPLTG[1st]", alg.inner_algs, " <-> ")
-
-order(::PalindromicPairLieTrotterGodunov) = 2
+function Base.show(io::IO, alg::PalindromicPairLieTrotterGodunov)
+    print(io, alg.local_extrapolation ? "PPLTG (" : "PPLTG[1st] (")
+    for inner_alg in alg.inner_algs[1:(end - 1)]
+        Base.show(io, inner_alg)
+        print(io, " <-> ")
+    end
+    length(alg.inner_algs) > 0 && Base.show(io, alg.inner_algs[end])
+    return print(io, ")")
+end
 
 @inline SciMLBase.isadaptive(::PalindromicPairLieTrotterGodunov) = true
 # The pair difference estimates the O(dt²) leading error term of a first order
@@ -118,6 +256,21 @@ function init_cache(
     return PalindromicPairLieTrotterGodunovCache(
         u, uprev, similar(u), similar(u), alg.local_extrapolation
     )
+end
+
+function _advance_child!(parent, child, i, dt)
+    idxs = parent.child_solution_indices[i]
+    sync = parent.child_synchronizers[i]
+
+    @timeit_debug "sync ->" forward_sync_subintegrator!(parent, child, idxs, sync)
+    @timeit_debug "time solve" advance_solution_by!(parent, child, dt)
+    if child_failed(child)
+        parent.force_stepfail = true
+        return
+    end
+
+    @timeit_debug "sync <-" backward_sync_subintegrator!(parent, child, idxs, sync)
+    return
 end
 
 # Forward sequence: A₁(dt) → … → A_N(dt)
@@ -180,103 +333,5 @@ function _perform_step!(
             (abstol + max(abs(parent.u), abs(parent.uprev)) * reltol)
         OrdinaryDiffEqCore.set_EEst!(parent, internalnorm(cache.utmp, parent.t + dt))
     end
-    return
-end
-
-# ---------------------------------------------------------------------------
-# Adjoint pairs of a table-driven scheme
-# ---------------------------------------------------------------------------
-"""
-    AdjointPair(base) <: AbstractOperatorSplittingAlgorithm
-
-Adaptive splitting scheme of order `p+1` built from a `base` scheme of odd order `p`,
-following [AuzHofKetKoc:2017:psm](@cite), eq. (3.2).
-
-One step runs `base` and its adjoint ``\\mathcal{S}^*`` from the same initial value.
-Their leading error terms are ``C h^{p+1}`` and ``(-1)^p C h^{p+1}``, so for odd `p`
-the signs oppose: the average is a solution of order `p+1`, and half the difference is
-an asymptotically correct estimate of the base scheme's local error, which drives the
-step size controller. A step therefore costs twice the base scheme.
-
-The base scheme's order must be **odd**. For even `p` the two leading terms are
-*equal* rather than opposite, so averaging cancels nothing and the difference stops
-being an error estimate.
-
-``\\mathcal{S}^*(h, u) = \\mathcal{S}^{-1}(-h, u)`` is the base scheme's entire flat
-sequence of flows reversed, every coefficient keeping its sign and its operator, so it
-reuses the same table and needs no extra coefficients.
-
-[`PalindromicPairLieTrotterGodunov`](@ref) is this construction at `p = 1`.
-
-As everywhere here, the order and the estimate cover the *splitting* error only and
-presume the inner solvers resolve their subproblems accurately relative to it.
-"""
-struct AdjointPair{BaseType, AlgTupleType <: Tuple} <: AbstractOperatorSplittingAlgorithm
-    base::BaseType
-    inner_algs::AlgTupleType # aliases `base.inner_algs`, so the tree machinery works unchanged
-
-    function AdjointPair(base::AbstractOperatorSplittingAlgorithm)
-        p = order(base)
-        isodd(p) || throw(
-            ArgumentError(
-                "AdjointPair needs a base scheme of odd order, got order $p. For even \
-                 orders a scheme and its adjoint share the same leading error term, so \
-                 averaging them raises no order and their difference is not an error \
-                 estimate."
-            )
-        )
-        return new{typeof(base), typeof(base.inner_algs)}(base, base.inner_algs)
-    end
-end
-
-function Base.show(io::IO, alg::AdjointPair)
-    print(io, "AdjointPair (")
-    Base.show(io, alg.base)
-    return print(io, ")")
-end
-
-coefficients(alg::AdjointPair) = coefficients(alg.base)
-order(alg::AdjointPair) = order(alg.base) + 1
-
-@inline SciMLBase.isadaptive(::AdjointPair) = true
-# The estimate measures the *base* scheme's leading error, not the pair's.
-alg_adaptive_order(alg::AdjointPair) = order(alg.base)
-
-struct AdjointPairCache{uType, uprevType, uforwardType, coeffType} <: AbstractOperatorSplittingCache
-    u::uType
-    uprev::uprevType
-    uforward::uforwardType # end state of the base sequence; reused as the residual buffer
-    coeffs::coeffType
-end
-
-function init_cache(
-        f::GenericSplitFunction, alg::AdjointPair;
-        uprev::AbstractArray, u::AbstractVector,
-    )
-    return AdjointPairCache(u, uprev, similar(u), coefficients(alg))
-end
-
-function _perform_step!(
-        parent,
-        children::Tuple,
-        cache::AdjointPairCache,
-        dt
-    )
-    (; uforward, coeffs) = cache
-
-    _table_stages!(parent, children, coeffs.a, dt)
-    parent.force_stepfail && return
-    uforward .= parent.u
-
-    # Rewind to the initial state of the step; uprev is untouched while stepping.
-    parent.u .= parent.uprev
-    rollback_children!(parent)
-
-    _table_stages_adjoint!(
-        parent, reverse(children), reverse(coeffs.a), dt, length(children)
-    )
-    parent.force_stepfail && return
-
-    _pair_average_and_estimate!(parent, uforward, dt)
     return
 end

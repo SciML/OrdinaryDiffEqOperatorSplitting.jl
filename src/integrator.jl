@@ -1650,7 +1650,7 @@ function advance_solution_by!(integrator::AnySplitIntegrator, dt)
     return advance_solution_by!(integrator, integrator.cache, dt)
 end
 
-# Algorithm-level dispatch (implemented per algorithm under src/solvers/)
+# Algorithm-level dispatch (implemented in solver.jl and coefficient_schemes.jl)
 function advance_solution_by!(
         integrator::AnySplitIntegrator,
         cache::AbstractOperatorSplittingCache, dt
