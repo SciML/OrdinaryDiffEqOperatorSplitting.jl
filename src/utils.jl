@@ -341,62 +341,133 @@ function _fix_dt_at_bounds!(integrator::AnySplitIntegrator)
 end
 
 """
-    reverse_direction!(integrator)
+    StopSchedule(t0, tf, tstops, d_discontinuities)
+
+The scheduled times of one node, as sorted raw (not `tdir`-scaled) times: `stops` holds
+every stop (`tstops`, derivative discontinuities and runtime additions) strictly inside
+the time span, `discontinuities` the declared derivative discontinuities. The end of the
+span is not a stop: a signed substep may run past it.
+
+The `tstops`/`d_discontinuities` queues are consumed as a node integrates and are
+keyed by the direction it faces, so a node that reverses and crosses a time again would
+find it gone. The schedule is never consumed: [`sync_queues!`](@ref) rebuilds the
+queues from it for whichever direction the node is about to integrate in.
+"""
+struct StopSchedule{T}
+    stops::Vector{T}
+    discontinuities::Vector{T}
+    declared::Vector{T} # `d_discontinuities` as given, so a `reinit!` can refilter them
+end
+
+function StopSchedule(t0, tf, tstops, d_discontinuities)
+    FT = typeof(tf)
+    schedule = StopSchedule(FT[], FT[], unique!(sort!(collect(FT, d_discontinuities))))
+    return reset_schedule!(schedule, t0, tf, tstops)
+end
+
+function reset_schedule!(schedule::StopSchedule{T}, t0, tf, tstops) where {T}
+    inside(t) = t0 < t < tf || tf < t < t0
+    empty!(schedule.discontinuities)
+    append!(schedule.discontinuities, filter(inside, schedule.declared))
+    empty!(schedule.stops)
+    append!(schedule.stops, filter(inside, collect(T, tstops)))
+    append!(schedule.stops, schedule.discontinuities)
+    unique!(sort!(schedule.stops))
+    return schedule
+end
+
+function add_scheduled_stop!(schedule::StopSchedule, t)
+    insorted(t, schedule.stops) || insert!(schedule.stops, searchsortedfirst(schedule.stops, t), t)
+    return schedule
+end
+
+# Number of `times` strictly ahead of `t` in direction `tdir`, and the nearest of them.
+function _ahead(times::Vector, t, tdir)
+    if tdir > 0
+        n = length(times) - searchsortedlast(times, t)
+        return n, n > 0 ? times[end - n + 1] : zero(t)
+    end
+    n = searchsortedfirst(times, t) - 1
+    return n, n > 0 ? times[n] : zero(t)
+end
+
+# Refill `heap` (keyed by `tdir`-scaled times) with the `times` ahead of `t`, unless it
+# already holds exactly those.
+function _sync_queue!(heap, times::Vector, t, tdir)
+    n, nearest = _ahead(times, t, tdir)
+    length(heap) == n && (n == 0 || first(heap) == tdir * nearest) && return heap
+    empty!(heap)
+    if tdir > 0
+        for i in (length(times) - n + 1):length(times)
+            push!(heap, times[i])
+        end
+    else
+        for i in n:-1:1
+            push!(heap, -times[i])
+        end
+    end
+    return heap
+end
+
+"""
+    sync_queues!(node, schedule)
+
+Make the `tstops` (and, for a leaf, `d_discontinuities`) queues of `node` hold exactly
+the scheduled times ahead of its current time in its current direction. Does nothing when
+they already do.
+"""
+function sync_queues!(integrator::DEIntegrator, schedule::StopSchedule)
+    (; t, tdir, opts) = integrator
+    _sync_queue!(opts.tstops, schedule.stops, t, tdir)
+    _sync_queue!(opts.d_discontinuities, schedule.discontinuities, t, tdir)
+    return integrator
+end
+
+function sync_queues!(sub::SplitSubIntegrator)
+    _sync_queue!(sub.tstops, sub.schedule.stops, sub.t, sub.tdir)
+    return sub
+end
+
+"""
+    reverse_direction!(integrator, schedule)
 
 Flip an already-initialized integrator's direction of integration in place.
 
 Negating `dt` alone does not work: `fix_dt_at_bounds!` re-signs it to `tdir` and would
 replace it with `+dtmin` before `perform_step!` saw it.
 
-The `tstops`/`saveat`/`d_discontinuities` heaps store `tdir`-scaled times, so negating
-every key re-expresses the same raw times under the new direction -- which inverts the
-heap order, hence the rebuild. Times now *behind* are dropped, because `handle_tstop!`
-errors on an unconsumed stop that `t` has passed.
+The `tstops`/`d_discontinuities` queues store `tdir`-scaled times and drop what has
+been passed, so they are rebuilt from the `schedule` for the new direction rather than
+re-signed.
 """
-function reverse_direction!(integrator::DEIntegrator)
+function reverse_direction!(integrator::DEIntegrator, schedule::StopSchedule)
     integrator.tdir = -integrator.tdir
     integrator.dt = -integrator.dt
     integrator.dtcache = -integrator.dtcache
     integrator.dtpropose = -integrator.dtpropose
-
-    opts = integrator.opts
-    opts.dtmax = -opts.dtmax
-
-    threshold = integrator.tdir * integrator.t
-    _reverse_time_heap!(opts.tstops, threshold)
-    _reverse_time_heap!(opts.saveat, threshold)
-    _reverse_time_heap!(opts.d_discontinuities, threshold)
-
-    return integrator
+    integrator.opts.dtmax = -integrator.opts.dtmax
+    return sync_queues!(integrator, schedule)
 end
 
 function reverse_direction!(sub::SplitSubIntegrator)
     sub.tdir = -sub.tdir
     sub.dt = -sub.dt
     sub.dtcache = -sub.dtcache
-
-    _reverse_time_heap!(sub.tstops, sub.tdir * sub.t)
+    sync_queues!(sub)
 
     # `add_tstop!` propagates eagerly to every descendant, so a child left facing the
     # old direction would reject the reversed node's next tstop as behind it.
-    _reverse_children!(sub.child_subintegrators)
+    _reverse_children!(sub.child_subintegrators, sub.schedule)
 
     return sub
 end
 
-@unroll function _reverse_children!(children::Tuple)
+@unroll function _reverse_children!(children::Tuple, schedule)
     @unroll for child in children
-        reverse_direction!(child)
+        reverse_direction!(child, schedule)
     end
 end
-
-function _reverse_time_heap!(heap, threshold)
-    for key in BinaryHeaps.extract_all!(heap)
-        reversed = -key
-        reversed > threshold && push!(heap, reversed)
-    end
-    return heap
-end
+reverse_direction!(child::SplitSubIntegrator, ::StopSchedule) = reverse_direction!(child)
 
 # Check time-step information consistency
 validate_time_point(integrator::AnySplitIntegrator) = validate_time_point(integrator, integrator.child_subintegrators)

@@ -171,6 +171,7 @@ the general $N$-operator palindromic scheme.
 two operators. Group additional operators in a nested `GenericSplitFunction`.
 Both schemes use negative substeps, so their inner solvers must support backward
 integration and their operators must be defined at the intermediate stage times.
+Stops and discontinuities are honored on every pass over them, backward ones included.
 
 [`AdjointPair`](@ref) runs an odd-order scheme and its reversed flow sequence from
 the same state. The average raises the splitting order by one, and half the

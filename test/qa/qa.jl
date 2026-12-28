@@ -32,3 +32,23 @@ run_qa(
         ),
     ),
 )
+
+@testset "time queue re-sync" begin
+    OS = OrdinaryDiffEqOperatorSplitting
+    BH = OS.BinaryHeaps
+    heap = BH.BinaryHeap{Float64, BH.FasterForward}(Float64[])
+    times = [0.1, 0.2, 0.3]
+
+    # Past every scheduled time, in either direction, there is nothing to rebuild.
+    OS._sync_queue!(heap, times, 0.5, 1.0)
+    OS._sync_queue!(heap, times, 0.0, -1.0)
+    @test (@allocated OS._sync_queue!(heap, times, 0.5, 1.0)) == 0
+    @test (@allocated OS._sync_queue!(heap, times, 0.0, -1.0)) == 0
+    @test isempty(heap)
+
+    # Behind and ahead of `t` are the two sides of the same raw times.
+    OS._sync_queue!(heap, times, 0.15, 1.0)
+    @test length(heap) == 2 && first(heap) == 0.2
+    OS._sync_queue!(heap, times, 0.15, -1.0)
+    @test length(heap) == 1 && first(heap) == -0.1
+end

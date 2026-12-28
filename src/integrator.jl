@@ -95,6 +95,7 @@ mutable struct SplitSubIntegrator{
         uType,
         tType,
         tstopsType,
+        scheduleType,
         EEstType,
         controllerType,
         cacheType,
@@ -114,6 +115,7 @@ mutable struct SplitSubIntegrator{
     dtcache::tType
     const dtchangeable::Bool
     tstops::tstopsType
+    const schedule::scheduleType
     iter::Int
     success_iter::Int
     EEst::EEstType
@@ -162,6 +164,7 @@ mutable struct OperatorSplittingIntegrator{
         heapType,
         tstopsType,
         saveatType,
+        scheduleType,
         callbackType,
         callbackCacheType,
         eventErrType,
@@ -189,6 +192,7 @@ mutable struct OperatorSplittingIntegrator{
     _tstops::tstopsType
     saveat::heapType
     _saveat::saveatType
+    const schedule::scheduleType
     callback::callbackType
     # Scratch buffers a `VectorContinuousCallback` needs; `nothing` when there is none.
     const callback_cache::callbackCacheType
@@ -376,6 +380,7 @@ function SciMLBase.__init(
         dtchangeable,
         tstops_internal, tstops,
         saveat_internal, saveat,
+        StopSchedule(t0, tf, tstops, d_discontinuities),
         callback,
         callback_cache,
         0, 1, zero(eventErrType),   # event_last_time, vector_event_last_time, last_event_error
@@ -475,6 +480,7 @@ function DiffEqBase.reinit!(
     integrator.dtcache = abs(config.values.dt)
     integrator.tstops, integrator.saveat =
         tstops_and_saveat_heaps(t0, tf, tstops, saveat)
+    reset_schedule!(integrator.schedule, t0, tf, tstops)
     integrator.iter = 0
     integrator.success_iter = 0
     reinit_node_controller!(integrator)
@@ -576,9 +582,12 @@ function _subreinit_child!(
         config::ConfigTree;
         t0,
         tf,
+        tstops,
         kwargs...
     )
     sub.t = t0
+    reset_schedule!(sub.schedule, t0, tf, tstops)
+    sync_queues!(sub)
     SciMLBase.set_proposed_dt!(sub, config.values.dt)
     set_dt!(sub, config.values.dt)
     sub.iter = 0
@@ -593,7 +602,7 @@ function _subreinit_child!(
         u0,
         sub.child_subintegrators,
         config;
-        t0, tf, kwargs...
+        t0, tf, tstops, kwargs...
     )
     return nothing
 end
@@ -697,30 +706,35 @@ end
 # (`next_sync_is_continuous`), so a rollback that left the leaf state stale would
 # silently resume from the failed attempt.
 rollback_children!(parent::AnySplitIntegrator) = _rollback_children!(
-    parent.child_subintegrators, parent.child_solution_indices, parent.u, parent.t
+    parent.child_subintegrators, parent.child_solution_indices, parent.u, parent.t,
+    parent.schedule
 )
-@unroll function _rollback_children!(children::Tuple, solution_indices::Tuple, u_parent, t)
+@unroll function _rollback_children!(
+        children::Tuple, solution_indices::Tuple, u_parent, t, schedule
+    )
     i = 0
     @unroll for child in children
         i += 1
-        rollback_child!(child, u_parent, solution_indices[i], t)
+        rollback_child!(child, u_parent, solution_indices[i], t, schedule)
     end
 end
-function rollback_child!(child::SplitSubIntegrator, u_parent, solution_indices, t)
+function rollback_child!(child::SplitSubIntegrator, u_parent, solution_indices, t, schedule)
     child.u .= @view u_parent[solution_indices]
     RecursiveArrayTools.recursivecopy!(child.uprev, child.u)
     child.t = t
     child.tprev = t
+    sync_queues!(child)
     _reset_child_failure!(child)
     rollback_children!(child)
     return nothing
 end
-function rollback_child!(child::DEIntegrator, u_parent, solution_indices, t)
+function rollback_child!(child::DEIntegrator, u_parent, solution_indices, t, schedule)
     child.u .= @view u_parent[solution_indices]
     RecursiveArrayTools.recursivecopy!(child.uprev, child.u)
     mark_state_modified!(child)
     child.t = t
     child.tprev = t
+    sync_queues!(child, schedule)
     _reset_child_failure!(child)
     return nothing
 end
@@ -1730,23 +1744,23 @@ function advance_solution_by!(
         sub::SplitSubIntegrator,
         dt
     )
-    _step_signed!(sub, dt)
+    _step_signed!(outer, sub, dt)
     return nothing
 end
 
 # Leaf dispatch
 function advance_solution_by!(outer::AnySplitIntegrator, child::DEIntegrator, dt)
-    _step_signed!(child, dt)
+    _step_signed!(outer, child, dt)
     return nothing
 end
 
 # Reversing first is also what satisfies `step!`'s own direction guard: once `tdir` is
 # flipped, a negative `dt` agrees with it.
-function _step_signed!(child, dt)
+function _step_signed!(outer, child, dt)
     if child.tdir * dt < zero(dt)
-        reverse_direction!(child)
+        reverse_direction!(child, outer.schedule)
         SciMLBase.step!(child, dt, true)
-        reverse_direction!(child)
+        reverse_direction!(child, outer.schedule)
     else
         SciMLBase.step!(child, dt, true)
     end
@@ -1855,6 +1869,7 @@ function _build_child(
         t0, t0, dt, dt,     # t, tprev, dt, dtcache
         isdtchangeable(alg),
         tstops_internal,
+        StopSchedule(t0, tf, tstops, d_discontinuities),
         0, 0,           # iter, success_iter
         EEst_val,
         controller_cache,
@@ -1979,9 +1994,27 @@ function DiffEqBase.add_tstop!(i::AnySplitIntegrator, t)
     is_past_t(i, t) &&
         error("Cannot add a tstop at $t because that is behind the current \
                integrator time $(i.t)")
+    record_stop!(i, t)
     DiffEqBase.add_tstop!.(i.child_subintegrators, t)
     push!(i.tstops, i.tdir * t)
     return nothing
+end
+
+# Only a stop added to the root belongs to the schedule: the stage-end stops that
+# `step!(sub, dt, true)` adds to a sub are transient.
+record_stop!(::SplitSubIntegrator, t) = nothing
+record_stop!(i::OperatorSplittingIntegrator, t) = schedule_stop!(i, t)
+
+function schedule_stop!(i::AnySplitIntegrator, t)
+    add_scheduled_stop!(i.schedule, t)
+    _schedule_stop_children!(i.child_subintegrators, t)
+    return nothing
+end
+schedule_stop!(::DEIntegrator, t) = nothing
+@unroll function _schedule_stop_children!(children::Tuple, t)
+    @unroll for child in children
+        schedule_stop!(child, t)
+    end
 end
 
 function DiffEqBase.add_saveat!(i::OperatorSplittingIntegrator, t)

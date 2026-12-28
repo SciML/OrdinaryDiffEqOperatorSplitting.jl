@@ -29,8 +29,7 @@ struct SplittingCoefficients{S, N, T}
             total = sum(a[j][i] for j in 1:S)
             total ≈ one(T) || throw(
                 ArgumentError(
-                    "operator $i's coefficients sum to $total rather than 1, so the \
-                     scheme is not consistent."
+                    lazy"operator $i's coefficients sum to $total rather than 1, so the scheme is not consistent."
                 )
             )
         end
@@ -97,8 +96,7 @@ function _require_two_operators(scheme, inner_algs)
     n = length(inner_algs)
     n == 2 || throw(
         ArgumentError(
-            "$scheme is a two-operator (AB) table but got $n operators. Group the \
-             operators into a nested GenericSplitFunction to use it with more."
+            lazy"$scheme is a two-operator (AB) table but got $n operators. Group the operators into a nested GenericSplitFunction to use it with more."
         )
     )
     return nothing
@@ -204,7 +202,9 @@ the signs oppose: the average is a solution of order `p+1`, and half the differe
 an asymptotically correct estimate of the base scheme's local error, which drives the
 step size controller. A step therefore costs twice the base scheme.
 
-The base scheme's order must be **odd**. For even `p` the two leading terms are
+The base scheme must supply a [`SplittingCoefficients`](@ref) table through
+`coefficients` and a matching cache through `init_cache` (as [`Ruth3`](@ref) does), and
+its order must be **odd**. For even `p` the two leading terms are
 *equal* rather than opposite, so averaging cancels nothing and the difference stops
 being an error estimate.
 
@@ -225,10 +225,12 @@ struct AdjointPair{BaseType, AlgTupleType <: Tuple} <: AbstractOperatorSplitting
         p = order(base)
         isodd(p) || throw(
             ArgumentError(
-                "AdjointPair needs a base scheme of odd order, got order $p. For even \
-                 orders a scheme and its adjoint share the same leading error term, so \
-                 averaging them raises no order and their difference is not an error \
-                 estimate."
+                lazy"AdjointPair needs a base scheme of odd order, got order $p. For even orders a scheme and its adjoint share the same leading error term, so averaging them raises no order and their difference is not an error estimate."
+            )
+        )
+        hasmethod(coefficients, Tuple{typeof(base)}) || throw(
+            ArgumentError(
+                lazy"AdjointPair reverses the base scheme's coefficient table, but $(typeof(base)) has no `coefficients` method."
             )
         )
         return new{typeof(base), typeof(base.inner_algs)}(base, base.inner_algs)

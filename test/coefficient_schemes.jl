@@ -145,4 +145,87 @@ end
         @test integ.iter == 4
         @test integ.u ≈ reference atol = 1.0e-12
     end
+
+    @testset "scheduled stops and discontinuities survive signed substeps" begin
+        # `B` is |t - 0.125| on its own clock, so each leaf segment integrates a linear
+        # forcing exactly as long as it is split at the kink. Yoshida4 drives that clock
+        # forward past 0.125, back across it and forward again within one macrostep, so
+        # the leaf needs the kink (and 0.225) again after every reversal.
+        zero_rhs(du, u, p, t) = (du .= 0; nothing)
+        kink_rhs(du, u, p, t) = (du[1] = abs(t - 0.125); nothing)
+        exact(t0, t1) = (abs2(t1 - 0.125) * sign(t1 - 0.125) - abs2(t0 - 0.125) * sign(t0 - 0.125)) / 2
+        kink = ODEFunction(kink_rhs)
+        zero_op = ODEFunction(zero_rhs)
+        flat = GenericSplitFunction((zero_op, kink), ([1], [1]))
+        nested = GenericSplitFunction(
+            (GenericSplitFunction((zero_op, kink), ([1], [1])), zero_op), ([1], [1])
+        )
+        leaves = (Tsit5(), Tsit5())
+
+        function kink_solve(f, alg, tspan; kwargs...)
+            prob = OperatorSplittingProblem(f, [0.0], tspan)
+            integ = DiffEqBase.init(
+                prob, alg; dt = 0.1, adaptive = false, tstops = [0.2],
+                d_discontinuities = [0.125, 0.225], kwargs...
+            )
+            DiffEqBase.solve!(integ)
+            return integ
+        end
+
+        @testset "forward" for alg in (Yoshida4(leaves), Ruth3(leaves))
+            integ = kink_solve(flat, alg, (0.0, 0.3))
+            @test integ.sol.retcode == ReturnCode.Success
+            @test integ.u[1] ≈ exact(0.0, 0.3) atol = 1.0e-12
+        end
+
+        @testset "backward" begin
+            integ = kink_solve(flat, Yoshida4(leaves), (0.3, 0.0))
+            @test integ.sol.retcode == ReturnCode.Success
+            @test integ.u[1] ≈ exact(0.3, 0.0) atol = 1.0e-12
+        end
+
+        @testset "nested" begin
+            integ = kink_solve(
+                nested, Yoshida4((StrangMarchuk(leaves), Tsit5())), (0.0, 0.3)
+            )
+            @test integ.sol.retcode == ReturnCode.Success
+            @test integ.u[1] ≈ exact(0.0, 0.3) atol = 1.0e-12
+        end
+
+        @testset "a rollback replays the stops the rolled-back span consumed" begin
+            prob = OperatorSplittingProblem(flat, [0.0], (0.0, 0.3))
+            integ = DiffEqBase.init(
+                prob, StrangMarchuk(leaves); dt = 0.1, adaptive = false, tstops = [0.2],
+                d_discontinuities = [0.125, 0.225]
+            )
+            for _ in 1:3 # stops at 0.1 (dt), 0.125 and 0.2
+                DiffEqBase.step!(integ)
+            end
+            leaf = integ.child_subintegrators[2]
+            @test integ.t == 0.2
+            @test length(leaf.opts.d_discontinuities) == 1
+
+            SciMLBase.change_t_via_interpolation!(integ, 0.15)
+            @test leaf.t == 0.15
+            @test length(leaf.opts.tstops) == 2
+            @test first(leaf.opts.tstops) == 0.2
+            @test length(leaf.opts.d_discontinuities) == 1
+            @test first(leaf.opts.d_discontinuities) == 0.225
+        end
+
+        @testset "the leaf's queues hold the schedule after a reversing macrostep" begin
+            prob = OperatorSplittingProblem(flat, [0.0], (0.0, 0.3))
+            integ = DiffEqBase.init(
+                prob, Yoshida4(leaves); dt = 0.1, adaptive = false, tstops = [0.2],
+                d_discontinuities = [0.125, 0.225]
+            )
+            DiffEqBase.step!(integ)
+            leaf = integ.child_subintegrators[2]
+            @test leaf.tdir == 1
+            @test length(leaf.opts.tstops) == 3
+            @test first(leaf.opts.tstops) == 0.125
+            @test length(leaf.opts.d_discontinuities) == 2
+            @test first(leaf.opts.d_discontinuities) == 0.125
+        end
+    end
 end

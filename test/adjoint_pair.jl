@@ -26,6 +26,11 @@ function splitting_error(alg, dt)
     return maximum(abs, integ.u .- uexact)
 end
 
+struct NoTable{T <: Tuple} <: OrdinaryDiffEqOperatorSplitting.AbstractOperatorSplittingAlgorithm
+    inner_algs::T
+end
+OrdinaryDiffEqOperatorSplitting.order(::NoTable) = 1
+
 @testset "Adjoint pairs" begin
     @testset "the base scheme must be of odd order" begin
         # Odd p is what makes the averaging work: the adjoint's leading error is
@@ -34,6 +39,9 @@ end
         @test AdjointPair(Ruth3((Tsit5(), Tsit5()))) isa AdjointPair
         @test_throws ArgumentError AdjointPair(StrangMarchuk((Tsit5(), Tsit5())))
         @test_throws ArgumentError AdjointPair(Yoshida4((Tsit5(), Tsit5())))
+
+        # An odd order alone is not enough: the pair reverses the base's table.
+        @test_throws ArgumentError AdjointPair(NoTable((Tsit5(), Tsit5())))
     end
 
     @testset "the pair raises the order by one" begin

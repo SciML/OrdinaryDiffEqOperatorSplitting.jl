@@ -187,6 +187,12 @@ A table-driven scheme implements `coefficients(alg)` and `order(alg)`.
 Each row of `SplittingCoefficients` is one stage and each column is an operator.
 The coefficients in each column must sum to one. The table cache runs each
 nonzero flow in stage order, and an adjoint reverses both stages and operators.
+[`AdjointPair`](@ref) wraps any odd-order scheme that provides such a table and a
+cache built from it.
+
+A stage with a negative coefficient runs its child backward. The child then crosses
+`tstops` and `d_discontinuities` again, so the tree keeps the full schedule and rebuilds
+each child's queues for the direction it is about to integrate in.
 
 ## Dense output
 
