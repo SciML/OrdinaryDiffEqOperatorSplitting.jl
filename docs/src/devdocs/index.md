@@ -183,6 +183,12 @@ interact.
 
 ## Coefficient tables
 
+```@docs
+OrdinaryDiffEqOperatorSplitting.SplittingCoefficients
+OrdinaryDiffEqOperatorSplitting.coefficients
+OrdinaryDiffEqOperatorSplitting.order
+```
+
 A table-driven scheme implements `coefficients(alg)` and `order(alg)`.
 Each row of `SplittingCoefficients` is one stage and each column is an operator.
 The coefficients in each column must sum to one. The table cache runs each

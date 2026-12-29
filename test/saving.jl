@@ -287,6 +287,41 @@ end
         @test integrator.saveiter == nsaved + 1
         @test integrator.sol.t[integrator.saveiter] == tmid
     end
+
+    @testset "preserves pending stops added directly to a child integrator" begin
+        visits = Float64[]
+        f1 = ODEFunction((du, u, p, t) -> (push!(visits, t); du[1] = t; nothing))
+        f2 = ODEFunction((du, u, p, t) -> (du[1] = 0.0; nothing))
+        f = GenericSplitFunction((f1, f2), ([1], [1]))
+        stop_prob = OperatorSplittingProblem(f, [0.0], (0.0, 1.0))
+        integrator = DiffEqBase.init(
+            stop_prob, LieTrotterGodunov((Euler(), Euler())); dt = 0.25, adaptive = false
+        )
+        DiffEqBase.step!(integrator)
+        SciMLBase.add_tstop!(integrator[f[1]], 0.3125)
+        SciMLBase.change_t_via_interpolation!(integrator, 0.125)
+        empty!(visits)
+        DiffEqBase.step!(integrator)
+
+        expected = (0.3125 - 0.125) * 0.125 + (0.375 - 0.3125) * 0.3125
+        @test 0.3125 in visits
+        @test integrator.u[1] ≈ expected
+
+        # Same contract when the stop is added to a nested splitting node.
+        inner = GenericSplitFunction((f1, f2), ([1], [1]))
+        outer = GenericSplitFunction((inner, f2), ([1], [1]))
+        nested_prob = OperatorSplittingProblem(outer, [0.0], (0.0, 1.0))
+        nested_alg = LieTrotterGodunov((LieTrotterGodunov((Euler(), Euler())), Euler()))
+        nested_int = DiffEqBase.init(nested_prob, nested_alg; dt = 0.25, adaptive = false)
+        DiffEqBase.step!(nested_int)
+        SciMLBase.add_tstop!(nested_int[outer[1]], 0.3125)
+        SciMLBase.change_t_via_interpolation!(nested_int, 0.125)
+        empty!(visits)
+        DiffEqBase.step!(nested_int)
+
+        @test 0.3125 in visits
+        @test nested_int.u[1] ≈ expected
+    end
 end
 
 @testset "solution object plumbing" begin

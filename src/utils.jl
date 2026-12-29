@@ -351,7 +351,8 @@ span is not a stop: a signed substep may run past it.
 The `tstops`/`d_discontinuities` queues are consumed as a node integrates and are
 keyed by the direction it faces, so a node that reverses and crosses a time again would
 find it gone. The schedule is never consumed: [`sync_queues!`](@ref) rebuilds the
-queues from it for whichever direction the node is about to integrate in.
+queues from it on direction reversal or reinitialization, and [`replay_queues!`](@ref)
+reinserts only the crossed interval on rollback.
 """
 struct StopSchedule{T}
     stops::Vector{T}
@@ -425,6 +426,54 @@ end
 
 function sync_queues!(sub::SplitSubIntegrator)
     _sync_queue!(sub.tstops, sub.schedule.stops, sub.t, sub.tdir)
+    return sub
+end
+
+# Reinsert only the scheduled `times` crossed when rolling back from `t_from` to `t_to`
+# in direction `tdir`, leaving pending stops ahead of `t_from` untouched.
+function _replay_queue!(heap, times::Vector, t_from, t_to, tdir)
+    if tdir > 0
+        t_to < t_from || return heap
+        lo = searchsortedlast(times, t_to) + 1
+        hi = searchsortedlast(times, t_from)
+        lo <= hi || return heap
+        if !isempty(heap) && first(heap) == times[hi]
+            hi -= 1
+        end
+        for i in lo:hi
+            push!(heap, times[i])
+        end
+    else
+        t_from < t_to || return heap
+        lo = searchsortedfirst(times, t_from)
+        hi = searchsortedfirst(times, t_to) - 1
+        lo <= hi || return heap
+        if !isempty(heap) && first(heap) == -times[lo]
+            lo += 1
+        end
+        for i in hi:-1:lo
+            push!(heap, -times[i])
+        end
+    end
+    return heap
+end
+
+"""
+    replay_queues!(node, t_from, t_to, schedule)
+
+Reinsert the scheduled stops (and, for a leaf, discontinuities) crossed while rolling
+`node` back from `t_from` to `t_to` in its current direction, without disturbing any
+pending entries already queued ahead of `t_from`.
+"""
+function replay_queues!(integrator::DEIntegrator, t_from, t_to, schedule::StopSchedule)
+    (; tdir, opts) = integrator
+    _replay_queue!(opts.tstops, schedule.stops, t_from, t_to, tdir)
+    _replay_queue!(opts.d_discontinuities, schedule.discontinuities, t_from, t_to, tdir)
+    return integrator
+end
+
+function replay_queues!(sub::SplitSubIntegrator, t_from, t_to)
+    _replay_queue!(sub.tstops, sub.schedule.stops, t_from, t_to, sub.tdir)
     return sub
 end
 

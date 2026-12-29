@@ -719,22 +719,24 @@ rollback_children!(parent::AnySplitIntegrator) = _rollback_children!(
     end
 end
 function rollback_child!(child::SplitSubIntegrator, u_parent, solution_indices, t, schedule)
+    t_from = child.t
     child.u .= @view u_parent[solution_indices]
     RecursiveArrayTools.recursivecopy!(child.uprev, child.u)
     child.t = t
     child.tprev = t
-    sync_queues!(child)
+    replay_queues!(child, t_from, t)
     _reset_child_failure!(child)
     rollback_children!(child)
     return nothing
 end
 function rollback_child!(child::DEIntegrator, u_parent, solution_indices, t, schedule)
+    t_from = child.t
     child.u .= @view u_parent[solution_indices]
     RecursiveArrayTools.recursivecopy!(child.uprev, child.u)
     mark_state_modified!(child)
     child.t = t
     child.tprev = t
-    sync_queues!(child, schedule)
+    replay_queues!(child, t_from, t, schedule)
     _reset_child_failure!(child)
     return nothing
 end
