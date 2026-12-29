@@ -165,6 +165,19 @@ $[L_1, L_2] = L_1 L_2 - L_2 L_1$ to cancel, leaving a local truncation error
 of $O(t^3)$ and hence second-order global accuracy. The same argument extends to
 the general $N$-operator palindromic scheme.
 
+## [Higher order splittings](@id theory_higher-order)
+
+[`Ruth3`](@ref) and [`Yoshida4`](@ref) are third- and fourth-order schemes for
+two operators. Group additional operators in a nested `GenericSplitFunction`.
+Both schemes use negative substeps, so their inner solvers must support backward
+integration and their operators must be defined at the intermediate stage times.
+Stops and discontinuities are honored on every pass over them, backward ones included.
+
+[`AdjointPair`](@ref) runs an odd-order scheme and its reversed flow sequence from
+the same state. The average raises the splitting order by one, and half the
+difference estimates the base scheme's error for adaptive step control
+[AuzHofKetKoc:2017:psm](@cite).
+
 ## References
 
 ```@bibliography

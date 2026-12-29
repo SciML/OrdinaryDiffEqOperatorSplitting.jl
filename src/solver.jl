@@ -180,9 +180,11 @@ from the same initial value. The leading splitting error of a Lie-Trotter sequen
 is ``\\frac{\\Delta t^2}{2}\\sum_{i<j} [A_j, A_i]``, and reversing the sequence
 flips the sign of every pairwise commutator, so the average of the pair is second
 order accurate for any number of operators. Half the pair difference estimates the
-local splitting error of a *single* sequence and drives the step size controller,
-making this the only splitting algorithm in this package that supports adaptive time
-stepping of the splitting itself.
+local splitting error of a *single* sequence and drives the step size controller.
+
+This is [`AdjointPair`](@ref) at `p = 1`, written out directly because it needs no
+coefficient table and, unlike the table-driven schemes, works for any number of
+operators.
 
 # Keywords
 
@@ -256,7 +258,7 @@ function init_cache(
     )
 end
 
-function _ppltg_advance_child!(parent, child, i, dt)
+function _advance_child!(parent, child, i, dt)
     idxs = parent.child_solution_indices[i]
     sync = parent.child_synchronizers[i]
 
@@ -276,7 +278,7 @@ end
     i = 0
     @unroll for child in children
         i += 1
-        _ppltg_advance_child!(parent, child, i, dt)
+        _advance_child!(parent, child, i, dt)
         parent.force_stepfail && return
     end
 end
@@ -286,7 +288,7 @@ end
     j = 0
     @unroll for child in rchildren
         j += 1
-        _ppltg_advance_child!(parent, child, N + 1 - j, dt)
+        _advance_child!(parent, child, N + 1 - j, dt)
         parent.force_stepfail && return
     end
 end

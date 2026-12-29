@@ -270,10 +270,11 @@ include("config_tree.jl")
 include("problem.jl")
 include("integrator.jl")
 include("solver.jl")
+include("coefficient_schemes.jl")
 include("utils.jl")
 
 export GenericSplitFunction, OperatorSplittingProblem, LieTrotterGodunov, StrangMarchuk,
-    PalindromicPairLieTrotterGodunov
+    PalindromicPairLieTrotterGodunov, Ruth3, Yoshida4, AdjointPair
 export SplitNode, TreeOption
 
 include("precompilation.jl")

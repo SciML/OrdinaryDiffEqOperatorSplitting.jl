@@ -1,15 +1,25 @@
-# helper function for setting up min/max heaps for tstops and saveat
+"""
+    tstops_and_saveat_heaps(t0, tf, tstops, saveat)
+
+Build the `tstops` and `saveat` heaps of a node covering `t0` to `tf`.
+
+Both store **`tdir`-scaled** times, the convention OrdinaryDiffEqCore's
+`initialize_tstops` follows, so that "the next one" is always the heap minimum and
+"ahead of `t`" is always `key > tdir * t`, whichever way the node integrates. It is
+also what lets [`reverse_direction!`](@ref) flip a node by re-signing its keys: the
+alternative, storing raw times and encoding the direction in the heap's ordering,
+puts the direction in the heap's *type*, where it cannot be changed in place.
+"""
 function tstops_and_saveat_heaps(t0, tf, tstops, saveat)
     FT = typeof(tf)
-    ordering = tf > t0 ? BinaryHeaps.FasterForward : BinaryHeaps.FasterReverse
+    tdir = tf > t0 ? one(FT) : -one(FT)
 
     # ensure that tstops includes tf and only has values ahead of t0
     tstops = [filter(t -> t0 < t < tf || tf < t < t0, tstops)..., tf]
-    tstops = BinaryHeaps.BinaryHeap{FT, ordering}(tstops)
+    tstops = BinaryHeaps.BinaryHeap{FT, BinaryHeaps.FasterForward}(tdir .* tstops)
 
     # Keep `t0 < t <= tf` in tdir-space: `save_start` owns the initial point and
     # `save_end` the final one, so leaving either in the heap would duplicate it.
-    tdir = tf > t0 ? one(FT) : -one(FT)
     saveat = if isnothing(saveat)
         FT[]
     elseif saveat isa Number
@@ -19,7 +29,7 @@ function tstops_and_saveat_heaps(t0, tf, tstops, saveat)
     else
         filter(t -> tdir * t0 < tdir * t <= tdir * tf, collect(FT, saveat))
     end
-    saveat = BinaryHeaps.BinaryHeap{FT, ordering}(saveat)
+    saveat = BinaryHeaps.BinaryHeap{FT, BinaryHeaps.FasterForward}(tdir .* saveat)
 
     return tstops, saveat
 end
@@ -326,9 +336,187 @@ function _fix_dt_at_bounds!(integrator::AnySplitIntegrator)
     # over dtmax if the two conflict.
     dtmax = abs(integrator.opts.dtmax)
     dtmin = abs(DiffEqBase.timedepentdtmin(integrator))
-    integrator.dt = tdir(integrator) * max(min(abs(integrator.dt), dtmax), dtmin)
+    integrator.dt = integrator.tdir * max(min(abs(integrator.dt), dtmax), dtmin)
     return nothing
 end
+
+"""
+    StopSchedule(t0, tf, tstops, d_discontinuities)
+
+The scheduled times of one node, as sorted raw (not `tdir`-scaled) times: `stops` holds
+every stop (`tstops`, derivative discontinuities and runtime additions) strictly inside
+the time span, `discontinuities` the declared derivative discontinuities. The end of the
+span is not a stop: a signed substep may run past it.
+
+The `tstops`/`d_discontinuities` queues are consumed as a node integrates and are
+keyed by the direction it faces, so a node that reverses and crosses a time again would
+find it gone. The schedule is never consumed: [`sync_queues!`](@ref) rebuilds the
+queues from it on direction reversal or reinitialization, and [`replay_queues!`](@ref)
+reinserts only the crossed interval on rollback.
+"""
+struct StopSchedule{T}
+    stops::Vector{T}
+    discontinuities::Vector{T}
+    declared::Vector{T} # `d_discontinuities` as given, so a `reinit!` can refilter them
+end
+
+function StopSchedule(t0, tf, tstops, d_discontinuities)
+    FT = typeof(tf)
+    schedule = StopSchedule(FT[], FT[], unique!(sort!(collect(FT, d_discontinuities))))
+    return reset_schedule!(schedule, t0, tf, tstops)
+end
+
+function reset_schedule!(schedule::StopSchedule{T}, t0, tf, tstops) where {T}
+    inside(t) = t0 < t < tf || tf < t < t0
+    empty!(schedule.discontinuities)
+    append!(schedule.discontinuities, filter(inside, schedule.declared))
+    empty!(schedule.stops)
+    append!(schedule.stops, filter(inside, collect(T, tstops)))
+    append!(schedule.stops, schedule.discontinuities)
+    unique!(sort!(schedule.stops))
+    return schedule
+end
+
+function add_scheduled_stop!(schedule::StopSchedule, t)
+    insorted(t, schedule.stops) || insert!(schedule.stops, searchsortedfirst(schedule.stops, t), t)
+    return schedule
+end
+
+# Number of `times` strictly ahead of `t` in direction `tdir`, and the nearest of them.
+function _ahead(times::Vector, t, tdir)
+    if tdir > 0
+        n = length(times) - searchsortedlast(times, t)
+        return n, n > 0 ? times[end - n + 1] : zero(t)
+    end
+    n = searchsortedfirst(times, t) - 1
+    return n, n > 0 ? times[n] : zero(t)
+end
+
+# Refill `heap` (keyed by `tdir`-scaled times) with the `times` ahead of `t`, unless it
+# already holds exactly those.
+function _sync_queue!(heap, times::Vector, t, tdir)
+    n, nearest = _ahead(times, t, tdir)
+    length(heap) == n && (n == 0 || first(heap) == tdir * nearest) && return heap
+    empty!(heap)
+    if tdir > 0
+        for i in (length(times) - n + 1):length(times)
+            push!(heap, times[i])
+        end
+    else
+        for i in n:-1:1
+            push!(heap, -times[i])
+        end
+    end
+    return heap
+end
+
+"""
+    sync_queues!(node, schedule)
+
+Make the `tstops` (and, for a leaf, `d_discontinuities`) queues of `node` hold exactly
+the scheduled times ahead of its current time in its current direction. Does nothing when
+they already do.
+"""
+function sync_queues!(integrator::DEIntegrator, schedule::StopSchedule)
+    (; t, tdir, opts) = integrator
+    _sync_queue!(opts.tstops, schedule.stops, t, tdir)
+    _sync_queue!(opts.d_discontinuities, schedule.discontinuities, t, tdir)
+    return integrator
+end
+
+function sync_queues!(sub::SplitSubIntegrator)
+    _sync_queue!(sub.tstops, sub.schedule.stops, sub.t, sub.tdir)
+    return sub
+end
+
+# Reinsert only the scheduled `times` crossed when rolling back from `t_from` to `t_to`
+# in direction `tdir`, leaving pending stops ahead of `t_from` untouched.
+function _replay_queue!(heap, times::Vector, t_from, t_to, tdir)
+    if tdir > 0
+        t_to < t_from || return heap
+        lo = searchsortedlast(times, t_to) + 1
+        hi = searchsortedlast(times, t_from)
+        lo <= hi || return heap
+        if !isempty(heap) && first(heap) == times[hi]
+            hi -= 1
+        end
+        for i in lo:hi
+            push!(heap, times[i])
+        end
+    else
+        t_from < t_to || return heap
+        lo = searchsortedfirst(times, t_from)
+        hi = searchsortedfirst(times, t_to) - 1
+        lo <= hi || return heap
+        if !isempty(heap) && first(heap) == -times[lo]
+            lo += 1
+        end
+        for i in hi:-1:lo
+            push!(heap, -times[i])
+        end
+    end
+    return heap
+end
+
+"""
+    replay_queues!(node, t_from, t_to, schedule)
+
+Reinsert the scheduled stops (and, for a leaf, discontinuities) crossed while rolling
+`node` back from `t_from` to `t_to` in its current direction, without disturbing any
+pending entries already queued ahead of `t_from`.
+"""
+function replay_queues!(integrator::DEIntegrator, t_from, t_to, schedule::StopSchedule)
+    (; tdir, opts) = integrator
+    _replay_queue!(opts.tstops, schedule.stops, t_from, t_to, tdir)
+    _replay_queue!(opts.d_discontinuities, schedule.discontinuities, t_from, t_to, tdir)
+    return integrator
+end
+
+function replay_queues!(sub::SplitSubIntegrator, t_from, t_to)
+    _replay_queue!(sub.tstops, sub.schedule.stops, t_from, t_to, sub.tdir)
+    return sub
+end
+
+"""
+    reverse_direction!(integrator, schedule)
+
+Flip an already-initialized integrator's direction of integration in place.
+
+Negating `dt` alone does not work: `fix_dt_at_bounds!` re-signs it to `tdir` and would
+replace it with `+dtmin` before `perform_step!` saw it.
+
+The `tstops`/`d_discontinuities` queues store `tdir`-scaled times and drop what has
+been passed, so they are rebuilt from the `schedule` for the new direction rather than
+re-signed.
+"""
+function reverse_direction!(integrator::DEIntegrator, schedule::StopSchedule)
+    integrator.tdir = -integrator.tdir
+    integrator.dt = -integrator.dt
+    integrator.dtcache = -integrator.dtcache
+    integrator.dtpropose = -integrator.dtpropose
+    integrator.opts.dtmax = -integrator.opts.dtmax
+    return sync_queues!(integrator, schedule)
+end
+
+function reverse_direction!(sub::SplitSubIntegrator)
+    sub.tdir = -sub.tdir
+    sub.dt = -sub.dt
+    sub.dtcache = -sub.dtcache
+    sync_queues!(sub)
+
+    # `add_tstop!` propagates eagerly to every descendant, so a child left facing the
+    # old direction would reject the reversed node's next tstop as behind it.
+    _reverse_children!(sub.child_subintegrators, sub.schedule)
+
+    return sub
+end
+
+@unroll function _reverse_children!(children::Tuple, schedule)
+    @unroll for child in children
+        reverse_direction!(child, schedule)
+    end
+end
+reverse_direction!(child::SplitSubIntegrator, ::StopSchedule) = reverse_direction!(child)
 
 # Check time-step information consistency
 validate_time_point(integrator::AnySplitIntegrator) = validate_time_point(integrator, integrator.child_subintegrators)
