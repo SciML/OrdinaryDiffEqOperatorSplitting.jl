@@ -207,7 +207,8 @@ end
 
             SciMLBase.change_t_via_interpolation!(integ, 0.15)
             @test leaf.t == 0.15
-            @test length(leaf.opts.tstops) == 2
+            # Replayed 0.2 plus untouched pending 0.225 and span endpoint 0.3.
+            @test length(leaf.opts.tstops) == 3
             @test first(leaf.opts.tstops) == 0.2
             @test length(leaf.opts.d_discontinuities) == 1
             @test first(leaf.opts.d_discontinuities) == 0.225
